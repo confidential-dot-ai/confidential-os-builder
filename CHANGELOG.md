@@ -13,13 +13,15 @@ a warning.
 
 ### Changed
 - The `attest` profile pins attestation-api from attestation-rs `e967531` to
-  `9b33b16` (`sha256:2b44ff9e…4f89`, tag `sha-9b33b16`). `/attest` answers
-  carry a top-level `collateral` field the service fetches from the vendors
-  (a guest without outbound HTTPS waits up to 5 s for it and answers
-  without it), `/verify` takes `policies` in place of `params` and refuses unknown fields,
-  and `/certs/status` and `/certs/refresh` are gone. The image is now an OCI
-  index; the sync script takes its one linux/amd64 image. `attest-gpu` keeps
-  its own pin. **Alters measurements** of every image built with `attest`.
+  release v0.7.0 (`sha256:9c6f21ee…8c3c`, tag `v0.7.0`). `/attest` answers
+  carry a top-level `collateral` field the service fetches from the vendors;
+  a guest that cannot reach them answers without it. `/verify` takes
+  `policies` and refuses unknown fields. A request with `params` is still
+  verified against the values it gives, under the current verifier's rules;
+  the baked config leaves that on. `/certs/status` and `/certs/refresh` are
+  gone. The image is now an OCI index; the sync script
+  takes its one linux/amd64 image. `attest-gpu` keeps its own pin. **Alters
+  measurements** of every image built with `attest`.
 
 ### Fixed
 - The `attest` and `attest-gpu` attestation-api configs no longer carry a

@@ -214,8 +214,13 @@ class ProfileTests(unittest.TestCase):
                 self.assertTrue(config.read_text().endswith("\n"))
 
     def test_baked_configs_pass_the_pinned_attestation_api_checks(self):
-        # Config::load and Config::validate in attestation-rs 9b33b16, the `attest` pin.
-        # `attest-gpu` pins an older build; this schema is the floor its config must also meet.
+        # Config::load and Config::validate in attestation-rs v0.7.0, the `attest` pin.
+        # `attest-gpu` pins an older build, so its config gets none of what v0.7.0 added.
+        added = {
+            "server": {"socket_mode", "socket_group", "max_connections"},
+            "attestation": {"allow_legacy_params"},
+            "verify": {"workers", "queue_per_worker", "queue_deadline_ms", "fetch_deadline_ms", "warm"},
+        }
         fields = {
             "server": {"bind", "tls"},
             "server.tls": {"enabled", "cert_path", "key_path"},
@@ -232,9 +237,11 @@ class ProfileTests(unittest.TestCase):
                 config = tomllib.loads(baked.read_text())
                 server = config.get("server", {})
                 tables = {**config, "server.tls": server.get("tls", {})}
+                extra = added if profile == "attest" else {}
                 for table, values in tables.items():
-                    self.assertIn(table, fields)
-                    self.assertLessEqual(set(values), fields[table], table)
+                    accepted = fields.get(table, set()) | extra.get(table, set())
+                    self.assertTrue(accepted, table)
+                    self.assertLessEqual(set(values), accepted, table)
                 host, _, port = server.get("bind", "0.0.0.0:8400").rpartition(":")
                 ipaddress.ip_address(host.strip("[]"))
                 self.assertLess(int(port), 65536)
