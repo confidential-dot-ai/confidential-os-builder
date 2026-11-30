@@ -11,6 +11,14 @@ a warning.
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-11-30
+
+**Changes measurements.** Images built from this release have new
+measurements; the entries below that alter or change measurements say which
+images and why. Rebuild images, publish their manifests and update verifier
+reference values before rollout. See
+[Versioning](https://github.com/confidential-dot-ai/confidential-os-builder/blob/main/docs/VERSIONING.md) for the migration policy.
+
 ### Changed
 - The `attest` profile pins attestation-api from attestation-rs `e967531` to
   release v0.7.0 (`sha256:9c6f21ee…8c3c`, tag `v0.7.0`). `/attest` answers
@@ -545,7 +553,8 @@ Initial public release.
 - `steep push` / `steep pull` (OCI via oras)
 - CI publishes base image as `ghcr.io/confidential-dot-ai/steep:base`
 
-[Unreleased]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.5.0...v0.6.0
