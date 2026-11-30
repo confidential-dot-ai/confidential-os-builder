@@ -11,15 +11,26 @@ a warning.
 
 ## [Unreleased]
 
+### Changed
+- The `attest` profile pins attestation-api from attestation-rs `e967531` to
+  release v0.7.0 (`sha256:9c6f21ee…8c3c`, tag `v0.7.0`). `/attest` answers
+  carry a top-level `collateral` field the service fetches from the vendors;
+  a guest that cannot reach them answers without it. `/verify` takes
+  `policies` and refuses unknown fields. A request with `params` and no
+  `policies` is still verified against the values it gives, under the
+  current verifier's rules; the baked config leaves that on. One with both
+  is refused. `/certs/status` and `/certs/refresh` are
+  gone. The image is now an OCI index; the sync script
+  takes its one linux/amd64 image. `attest-gpu` keeps its own pin. **Alters
+  measurements** of every image built with `attest`.
+
 ### Fixed
 - The `attest` and `attest-gpu` attestation-api configs no longer carry a
   `[certs]` table. attestation-api since attestation-rs `92816f10` rejects
   unknown fields and has no `[certs]`, so it refused the baked config and
-  never started. Older attestation-api builds, including the one these
-  profiles pin, fill the table with defaults: `attest-gpu` is unchanged, and
-  `attest` stops prefetching the Genoa VCEK chain at startup and fetches it
-  on first use instead. **Alters measurements** of every image built with
-  either profile.
+  never started. The older build `attest-gpu` pins fills the table with
+  defaults, so its behaviour is unchanged. **Alters measurements** of every
+  image built with either profile.
 
 ## [0.8.0] — 2026-11-27
 

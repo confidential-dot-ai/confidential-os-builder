@@ -24,7 +24,9 @@ if [ -f "$STAGE_DIR/usr/local/bin/attestation-api" ] && \
 fi
 
 # Pinned digest of the GPU-capable attestation runtime. Bumping it changes the
-# launch measurement of every --profile attest-gpu build.
+# launch measurement of every --profile attest-gpu build. This digest names an
+# image manifest; one that names an OCI index needs the unwrap step in the
+# `attest` profile's sync first.
 IMAGE="ghcr.io/confidential-dot-ai/attestation-api-gpu@sha256:375136d59811b8d48dfbaa4e4f1ccd16c4a043c1051c4b881c8d0575236e5097"
 ORAS_AUTH=()
 if [ -f "$SRCDIR/mkosi.local/oras-auth.json" ]; then
