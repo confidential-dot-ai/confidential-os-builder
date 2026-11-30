@@ -16,6 +16,10 @@ Type=oneshot
 RemainAfterExit=yes
 # Skip on a GPU-less boot — same degraded-nothing posture as the other nvidia units.
 ExecCondition=/bin/sh -c 'grep -qx 0x10de /sys/bus/pci/devices/*/vendor 2>/dev/null'
+# A oneshot has no start timeout by default, and the modules latch waits for
+# this unit, so a hung nvidia-modprobe would hold SSH and the runtimes back
+# for good. The script makes one device node; a minute is far above that.
+TimeoutStartSec=60
 # Logic lives in a script, not inline: systemd's unit parser mangles a multi-line
 # ExecStart with $()/backslash-continuations ("Ignoring unknown escape sequences"),
 # which silently skips the mknod and leaves CUDA at error 802.

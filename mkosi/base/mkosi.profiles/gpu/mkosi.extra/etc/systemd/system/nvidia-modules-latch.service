@@ -6,9 +6,13 @@ Description=Latch kernel.modules_disabled after the GPU driver is loaded
 # bring-up was skipped (e.g. a CPU-only boot of the GPU image), where it simply
 # hardens a kernel that loaded nothing.
 After=nvidia-cc-ready.service systemd-modules-load.service
+# nvidia-imex-channel calls nvidia-modprobe, which loads the driver if it is
+# not resident. It is not ordered against CC-ready, so wait for it by name.
+After=nvidia-imex-channel.service
 # Whatever starts the latch also starts GPU bring-up, so After= above always
 # has something to wait for. Wants, not Requires, for the reason given above.
-Wants=nvidia-cc-ready.service
+# On a boot without a GPU the IMEX unit is pulled in too and skips itself.
+Wants=nvidia-cc-ready.service nvidia-imex-channel.service
 # Until the latch is set a validly signed module still loads, so the units
 # that hand out root shells and start workloads must not run first: SSH, and
 # the container runtimes that every workload goes through. These units wait

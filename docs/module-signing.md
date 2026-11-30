@@ -10,6 +10,25 @@ latches `kernel.modules_disabled=1` once they are loaded. SSH and the
 container runtimes are ordered after that latch, and the guest powers off if
 it cannot be set. The signature is lockdown plumbing.
 
+The latch pulls in and waits for the bring-up steps that can call the module
+loader. Each has its own start timeout, so a hang delays the latch, and SSH
+behind it, for a bounded time. After a timeout systemd still has to stop the
+step, which can add to the wait:
+
+| Unit | Start timeout |
+|---|---|
+| `nvidia-gpu-flr.service` | 600 s |
+| `nvidia-persistenced.service` | 300 s |
+| `nvidia-cc-ready.service` | 300 s |
+| `nvidia-imex-channel.service` | 60 s |
+
+The latch names the last two; they follow the first two. It is also ordered
+after `systemd-modules-load.service`, without pulling it in. A new bring-up step
+that can call the module loader must be added to the latch's `After=` and
+`Wants=`, and must set its own start timeout first. A oneshot has none by
+default, and without one a hang would hold SSH back for good. The latch uses
+`Wants=`, so a step that fails or is skipped does not stop it.
+
 If the latch command fails, or has not returned after 30 seconds, the guest
 powers off at once, with no retry. No failed unit is left to inspect and SSH
 never starts. If the latch unit is missing or cannot be loaded, nothing

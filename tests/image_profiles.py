@@ -293,7 +293,12 @@ class GpuModuleLatchTests(unittest.TestCase):
         for name in ("ssh.service", "containerd.service", "docker.service"):
             self.assertIn(name, before)
         self.assertIn("FailureAction=poweroff-force", unit)
-        self.assertIn("Wants=nvidia-cc-ready.service", unit)
+        # Every bring-up step that calls the module loader finishes first, and
+        # none of them can hold the latch back without a bound.
+        self.assertIn("After=nvidia-imex-channel.service", unit)
+        self.assertIn("Wants=nvidia-cc-ready.service nvidia-imex-channel.service", unit)
+        imex = (gpu / "etc/systemd/system/nvidia-imex-channel.service").read_text().splitlines()
+        self.assertIn("TimeoutStartSec=60", imex)
         for name in ("ssh", "containerd", "docker"):
             drop_in = (gpu / f"etc/systemd/system/{name}.service.d/10-modules-latch.conf").read_text().splitlines()
             self.assertEqual("[Unit]", drop_in[0])

@@ -86,6 +86,10 @@ class LatchBootTests(unittest.TestCase):
         # reads; nothing here ever tries the write.
         install("nvidia-cc-ready.service", stub(mark(
             "cc-ready", f"; findmnt -no OPTIONS /proc/sys > /proc-sys-options; sleep {BRING_UP_SECONDS}")))
+        # A bring-up step that calls the module loader and outlasts CC-ready.
+        # It marks when it finishes; the latch must not run before that.
+        install("nvidia-imex-channel.service", stub(
+            mark("imex-channel").replace("echo", f"sleep {BRING_UP_SECONDS + 2}; echo")))
         if latch:
             install(LATCH, (UNITS / LATCH).read_text())
             command = {"ok": mark("latch"), "fail": mark("latch-attempt", "; exit 1"),
@@ -121,21 +125,25 @@ class LatchBootTests(unittest.TestCase):
 
     def test_protected_units_start_after_a_slow_bring_up_and_the_latch(self):
         marks = self.boot("ok")
-        self.assertEqual(["cc-ready", "latch"], marks[:2])
-        self.assertEqual(sorted(PROTECTED), sorted(marks[2:5]))
-        self.assertEqual(["finish"], marks[5:])
+        self.assertEqual(["cc-ready", "imex-channel", "latch"], marks[:3])
+        self.assertEqual(sorted(PROTECTED), sorted(marks[3:6]))
+        self.assertEqual(["finish"], marks[6:])
 
     def test_a_failed_latch_powers_off_before_anything_starts(self):
-        self.assertEqual(["cc-ready", "latch-attempt"], self.boot("fail"))
+        self.assertEqual(["cc-ready", "imex-channel", "latch-attempt"], self.boot("fail"))
 
     def test_a_hung_latch_powers_off_at_the_units_own_timeout(self):
         # Nothing here shortens the timeout: the boot ends only because the
         # shipped unit bounds its start. The stub ignores SIGTERM, as a write
         # stuck in the kernel would.
-        self.assertEqual(["cc-ready", "latch-attempt"], self.boot("hang"))
+        self.assertEqual(["cc-ready", "imex-channel", "latch-attempt"], self.boot("hang"))
 
     def test_protected_units_do_not_start_without_the_latch_unit(self):
-        self.assertEqual(["cc-ready", "finish"], self.boot(None))
+        # Nothing orders the bring-up stubs against finish here, so only check
+        # that the boot got to its end with the protected units still down.
+        marks = self.boot(None)
+        self.assertEqual("finish", marks[-1])
+        self.assertFalse(set(PROTECTED) & set(marks))
 
 
 if __name__ == "__main__":

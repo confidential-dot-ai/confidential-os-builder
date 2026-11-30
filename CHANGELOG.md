@@ -28,6 +28,11 @@ a warning.
   A missing or unloadable latch unit does not power the guest off: those
   services stay down, with at most systemd's own unit-load error logged.
   `attestation-api.service` does not wait for the latch.
+  The latch also waits for `nvidia-imex-channel.service`, which calls
+  `nvidia-modprobe` and was not ordered against it, and that unit's start is
+  now bounded at 60 s. The latch pulls that unit in, so it is started on
+  every boot that starts the latch; without a GPU it skips itself. If it
+  fails or times out the latch still runs.
   **Alters measurements** of
   the `general-purpose-gpu` image and of any image using the `gpu` profile.
 
