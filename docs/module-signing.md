@@ -27,7 +27,10 @@ after `systemd-modules-load.service`, without pulling it in. A new bring-up step
 that can call the module loader must be added to the latch's `After=` and
 `Wants=`, and must set its own start timeout first. A oneshot has none by
 default, and without one a hang would hold SSH back for good. The latch uses
-`Wants=`, so a step that fails or is skipped does not stop it.
+`Wants=`, so a step that fails or is skipped does not stop it. If the IMEX
+step fails, for example because the driver registered no IMEX device, the
+latch is still set and SSH still starts; the failed unit stays visible in
+`systemctl --failed`, and multi-GPU workloads may not initialize.
 
 If the latch command fails, or has not returned after 30 seconds, the guest
 powers off at once, with no retry. No failed unit is left to inspect and SSH
