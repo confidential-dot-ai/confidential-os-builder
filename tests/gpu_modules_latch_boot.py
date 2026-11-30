@@ -22,6 +22,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 UNITS = ROOT / "mkosi/base/mkosi.profiles/gpu/mkosi.extra/etc/systemd/system"
 LATCH = "nvidia-modules-latch.service"
+IMEX = "nvidia-imex-channel.service"
 PROTECTED = ("ssh", "containerd", "docker")
 IMAGE = "confos-gpu-latch-test"
 # ubuntu:26.04, the release the images are built from.
@@ -42,6 +43,8 @@ RUN_FLAGS = [
 ]
 BRING_UP_SECONDS = 3
 FINISH_SECONDS = 8
+# Above the IMEX unit's 60 s start timeout, which one case waits out.
+BOOT_SECONDS = 150
 
 
 def mark(name, then=""):
@@ -65,8 +68,11 @@ class LatchBootTests(unittest.TestCase):
         if build.returncode:
             raise RuntimeError(build.stderr)
 
-    def boot(self, latch):
-        """Boot with the latch succeeding ("ok"), failing ("fail"), hanging ("hang") or absent (None)."""
+    def boot(self, latch, imex="ok"):
+        """Boot with the latch succeeding ("ok"), failing ("fail"), hanging ("hang") or absent (None).
+
+        The IMEX step finishes late ("ok"), exits non-zero ("fail") or never returns ("hang").
+        """
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         system = Path(tmp.name) / "etc/systemd/system"
@@ -86,10 +92,17 @@ class LatchBootTests(unittest.TestCase):
         # reads; nothing here ever tries the write.
         install("nvidia-cc-ready.service", stub(mark(
             "cc-ready", f"; findmnt -no OPTIONS /proc/sys > /proc-sys-options; sleep {BRING_UP_SECONDS}")))
-        # A bring-up step that calls the module loader and outlasts CC-ready.
-        # It marks when it finishes; the latch must not run before that.
-        install("nvidia-imex-channel.service", stub(
-            mark("imex-channel").replace("echo", f"sleep {BRING_UP_SECONDS + 2}; echo")))
+        # The shipped IMEX unit, with its GPU check dropped and its command
+        # replaced. Its own start timeout stays, and "ok" outlasts CC-ready
+        # and marks when it finishes: the latch must not run before that. It
+        # is not enabled here, so it starts only because the latch wants it.
+        (system / IMEX).write_text((UNITS / IMEX).read_text())
+        command = {"ok": mark("imex-channel").replace("echo", f"sleep {BRING_UP_SECONDS + 2}; echo"),
+                   "fail": mark("imex-attempt", "; exit 1"),
+                   "hang": mark("imex-attempt", "; sleep infinity")}[imex]
+        override = system / f"{IMEX}.d"
+        override.mkdir()
+        (override / "99-test.conf").write_text(f"[Service]\nExecCondition=\nExecStart=\nExecStart={command}\n")
         if latch:
             install(LATCH, (UNITS / LATCH).read_text())
             command = {"ok": mark("latch"), "fail": mark("latch-attempt", "; exit 1"),
@@ -112,7 +125,7 @@ class LatchBootTests(unittest.TestCase):
         self.assertEqual("false", privileged, "a privileged container could write the host's sysctls")
         self.assertEqual(0, docker("cp", f"{tmp.name}/.", f"{container}:/").returncode)
         try:
-            docker("start", "-a", container, timeout=90)
+            docker("start", "-a", container, timeout=BOOT_SECONDS)
         except subprocess.TimeoutExpired:
             self.fail("the container did not power off")
         options = Path(tmp.name) / "proc-sys-options"
@@ -137,6 +150,21 @@ class LatchBootTests(unittest.TestCase):
         # shipped unit bounds its start. The stub ignores SIGTERM, as a write
         # stuck in the kernel would.
         self.assertEqual(["cc-ready", "imex-channel", "latch-attempt"], self.boot("hang"))
+
+    def test_a_failed_imex_step_does_not_stop_the_latch(self):
+        marks = self.boot("ok", imex="fail")
+        self.assertEqual(["cc-ready", "imex-attempt"], sorted(marks[:2]))
+        self.assertEqual("latch", marks[2])
+        self.assertEqual(sorted(PROTECTED), sorted(marks[3:6]))
+
+    def test_a_hung_imex_step_times_out_and_the_latch_then_runs(self):
+        # Nothing here shortens the timeout: the latch runs only because the
+        # shipped IMEX unit bounds its own start.
+        marks = self.boot("ok", imex="hang")
+        self.assertEqual(["cc-ready", "imex-attempt"], sorted(marks[:2]))
+        self.assertEqual("latch", marks[2])
+        self.assertEqual(sorted(PROTECTED), sorted(marks[3:6]))
+        self.assertEqual("finish", marks[-1])
 
     def test_protected_units_do_not_start_without_the_latch_unit(self):
         # Nothing orders the bring-up stubs against finish here, so only check
