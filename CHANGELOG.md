@@ -11,6 +11,16 @@ a warning.
 
 ## [Unreleased]
 
+### Fixed
+- The `attest` and `attest-gpu` attestation-api configs no longer carry a
+  `[certs]` table. attestation-api since attestation-rs `92816f10` rejects
+  unknown fields and has no `[certs]`, so it refused the baked config and
+  never started. Older attestation-api builds, including the one these
+  profiles pin, fill the table with defaults: `attest-gpu` is unchanged, and
+  `attest` stops prefetching the Genoa VCEK chain at startup and fetches it
+  on first use instead. **Alters measurements** of every image built with
+  either profile.
+
 ## [0.8.0] — 2026-11-27
 
 **Changes measurements.** Images built from this release have new
