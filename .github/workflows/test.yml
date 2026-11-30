@@ -31,6 +31,11 @@ permissions: read-all
 env:
     CARGO_TERM_COLOR: always
 
+# A dispatch may publish diagnostic candidates, so it never supersedes another run.
+concurrency:
+    group: test-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+    cancel-in-progress: true
+
 jobs:
     snp-boot-diagnostics:
         if: github.event_name == 'workflow_dispatch' && inputs.snp_boot_diagnostics
@@ -68,6 +73,7 @@ jobs:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
             - run: bash .github/scripts/tests/test-kernel-checksum.sh
             - run: bash .github/scripts/tests/test-kernel-release.sh
+            - run: bash .github/scripts/tests/test-prepare-release.sh
 
     immutable-root:
         name: Immutable root regression tests

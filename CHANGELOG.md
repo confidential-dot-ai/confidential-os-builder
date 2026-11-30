@@ -4,9 +4,22 @@ All notable changes to Confidential OS Builder are documented here. The format f
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 the policy in [docs/VERSIONING.md](docs/VERSIONING.md) — in particular,
 entries call out changes that **alter measurements** of otherwise-identical
-build configs, since those invalidate published reference values.
+build configs, since those invalidate published reference values. Such an
+entry says **Alters measurements** or **Changes measurements** in those
+words: the release tooling looks for them to open the release's section with
+a warning.
 
 ## [Unreleased]
+
+### Changed
+- The `attest` profile pins attestation-api from attestation-rs `e967531` to
+  `9b33b16` (`sha256:2b44ff9e…4f89`, tag `sha-9b33b16`). `/attest` answers
+  carry a top-level `collateral` field the service fetches from the vendors
+  (a guest without outbound HTTPS waits up to 5 s for it and answers
+  without it), `/verify` takes `policies` in place of `params` and refuses unknown fields,
+  and `/certs/status` and `/certs/refresh` are gone. The image is now an OCI
+  index; the sync script takes its one linux/amd64 image. `attest-gpu` keeps
+  its own pin. **Alters measurements** of every image built with `attest`.
 
 ### Fixed
 - The `attest` and `attest-gpu` attestation-api configs no longer carry a
@@ -15,6 +28,85 @@ build configs, since those invalidate published reference values.
   never started. The older build `attest-gpu` pins fills the table with
   defaults, so its behaviour is unchanged. **Alters measurements** of every
   image built with either profile.
+
+## [0.8.0] — 2026-11-27
+
+**Changes measurements.** Images built from this release have new
+measurements; the entries below that alter or change measurements say which
+images and why. Rebuild images, publish their manifests and update verifier
+reference values before rollout. See
+[Versioning](https://github.com/confidential-dot-ai/confidential-os-builder/blob/main/docs/VERSIONING.md) for the migration policy.
+
+### Added
+- `confos push --digest-file <PATH>` writes the digest of the manifest it
+  pushed, as `sha256:<hex>`, taken from the push rather than from a tag.
+
+### Changed
+- Bump the shared guest kernel from Linux 6.18.62 to 6.18.65 for the base,
+  general-purpose CPU and general-purpose GPU images. Linux 6.18.65 carries
+  ACPICA's parser-bound initialization in `acpi_install_method`, so the
+  trusted-AML patch drops its copy of that hunk; its enforcement hunks and
+  the SEV-SNP measurement-register patch apply unchanged. The resolved
+  kernel configs lose `CONFIG_SATA_INIC162X`, which 6.18.65 removes, and
+  are otherwise identical apart from the version header. **Alters
+  measurements**: rebuild images and signed GPU modules, publish new
+  manifests and update verifier reference values before rollout.
+- Base and initrd apt snapshots advance from `20261109T000000Z` to
+  `20261126T000000Z`, picking up `krb5` 1.22.1-2ubuntu4.3, `glibc`
+  2.43-2ubuntu2.7, `perl` 5.40.1-7ubuntu0.4, `libexpat1` 2.7.4-1ubuntu0.3,
+  `libsqlite3-0` 3.46.1-9ubuntu0.4, `cloud-init` 26.2-0ubuntu1~26.04.2,
+  `python3-jwt` 2.10.1-4ubuntu1.4 and `python3-oauthlib` 3.3.1-1ubuntu0.1.
+  Host build deps follow the base pin. **Alters measurements** of every
+  image.
+- Replace the `chrono` dependency, which RUSTSEC-2026-0543 marks
+  unmaintained, with `jiff`. `build.timestamp` and the kernel manifest's
+  `built_at` keep their format. `igvm-tools`' `generated_at` is now whole
+  seconds with a `Z` suffix, as its README documents, instead of
+  nanoseconds with `+00:00`.
+
+## [0.7.0] — 2026-11-16
+
+**Changes measurements.** Every image built from this release has new
+launch digests, RTMRs and root hashes: the shared guest kernel moves to
+Linux 6.18.62 and the base and initrd apt snapshots advance to
+`20261109T000000Z`. The `general-purpose-gpu` image also serves dcgm-exporter
+beyond loopback only when the launch asks for it. Rebuild images, publish
+their manifests and update verifier reference values before rollout. See
+[Versioning](docs/VERSIONING.md) for the migration policy.
+
+### Changed
+- The `general-purpose-gpu` image's dcgm-exporter listens on TCP 9400 on
+  every address only when the launch-bound `pubkey` file carries the line
+  `# confos-gpu-metrics/v1`, and on loopback otherwise, so the choice to serve
+  GPU metrics beyond the guest is measured. This replaces the unconditional
+  every-address listener of #193. The local OpenTelemetry Collector still
+  reads `127.0.0.1:9400`. **Alters measurements** of the
+  `general-purpose-gpu` image.
+- Bump the shared guest kernel from Linux 6.18.60 to 6.18.62 for the base,
+  general-purpose CPU and general-purpose GPU images. Both kernel patches
+  apply unchanged and the resolved kernel configs are identical apart from
+  the version header. **Alters measurements**: rebuild images and signed
+  GPU modules, publish new manifests and update verifier reference values
+  before rollout.
+- Base and initrd apt snapshots advance from `20261030T000000Z` to
+  `20261109T000000Z`, picking up `ca-certificates`
+  20260816ubuntu0.26.04.2, `apt`/`libapt-pkg7.0` 3.2.1ubuntu0.1 and
+  `libpcre2-8-0` 10.46-1ubuntu0.1. Host build deps follow the base pin.
+  **Alters measurements** of every image.
+
+## [0.6.0] — 2026-11-02
+
+**Changes measurements.** Every image built from this release has new
+launch digests, RTMRs and root hashes: the shared guest kernel moves to
+Linux 6.18.60, the base and initrd apt snapshots advance, OVMF is rebuilt,
+and the SEV-SNP kernel carries the measurement registers (#170). Whether a
+report commits to them is the profile's choice: a measured command line with
+`snp_measurement_registers=off` keeps `REPORT_DATA` plain, as `general-purpose`
+does below, and the choice is visible in the launch digest. Rebuild images,
+publish their manifests and update verifier reference values before rollout.
+See [Versioning](docs/VERSIONING.md) for the migration policy.
+
+### Fixed
 - Backport ACPICA's parser-bound initialization in `acpi_install_method`
   for Linux 6.18.60. This fixes the trusted-AML test's unhardened positive
   control. Trusted kernels still reject dynamic method installation.
@@ -125,14 +217,6 @@ build configs, since those invalidate published reference values.
   artifacts, matching the GPU attestation hook.
 
 ### Changed
-- The `attest` profile pins attestation-api from attestation-rs `e967531` to
-  `9b33b16` (`sha256:2b44ff9e…4f89`, tag `sha-9b33b16`). `/attest` answers
-  carry a top-level `collateral` field the service fetches from the vendors
-  (a guest without outbound HTTPS waits up to 5 s for it and answers
-  without it), `/verify` takes `policies` in place of `params` and refuses unknown fields,
-  and `/certs/status` and `/certs/refresh` are gone. The image is now an OCI
-  index; the sync script takes its one linux/amd64 image. `attest-gpu` keeps
-  its own pin. **Alters measurements** of every image built with `attest`.
 - **Changes measurements for `attest-gpu` builds.** Pin the published GPU
   attestation runtime instead of the unpublished-artifact sentinel and stage
   its versioned libnvat/ICU dependencies. The CPU-only base is unaffected.
@@ -458,7 +542,12 @@ Initial public release.
 - `steep push` / `steep pull` (OCI via oras)
 - CI publishes base image as `ghcr.io/confidential-dot-ai/steep:base`
 
-[Unreleased]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.4.3...v0.5.0
+[0.4.3]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.3.0...v0.4.0

@@ -1,5 +1,9 @@
 # Confidential OS Builder
 
+[![Test](https://github.com/confidential-dot-ai/confidential-os-builder/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/confidential-dot-ai/confidential-os-builder/actions/workflows/test.yml?query=branch%3Amain)
+[![Base image](https://github.com/confidential-dot-ai/confidential-os-builder/actions/workflows/base.yml/badge.svg?branch=main)](https://github.com/confidential-dot-ai/confidential-os-builder/actions/workflows/base.yml?query=branch%3Amain)
+[![General-purpose images](https://github.com/confidential-dot-ai/confidential-os-builder/actions/workflows/general-purpose.yml/badge.svg?branch=main)](https://github.com/confidential-dot-ai/confidential-os-builder/actions/workflows/general-purpose.yml?query=branch%3Amain)
+
 Confidential OS Builder (`confos`) is a confidential VM image builder for
 AMD SEV-SNP and Intel TDX. It produces bit-identical, attestable disk images
 from declarative configuration. The `build` command builds a dm-verity
@@ -269,6 +273,7 @@ Push flags:
 | `--registry <URL>` | `ghcr.io/confidential-dot-ai/confidential-os-builder` (env: `CONFOS_OCI_REGISTRY`) | Registry repository — matches where CI publishes `base`. |
 | `--cdi` | off | Pack everything into a single `tar+gzip` layer with `disk.raw` under `disk/` — the layout KubeVirt CDI's registry importer expects. |
 | `--tag <TAG>` | basename of `<DIR>` | Image tag. |
+| `--digest-file <PATH>` | off | After a successful push, write the pushed manifest's digest (`sha256:<hex>`) to `PATH`. |
 
 ### `confos igvm` — generate additional IGVM SMP variants
 
