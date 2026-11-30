@@ -11,6 +11,7 @@ After=nvidia-cc-ready.service systemd-modules-load.service
 After=nvidia-imex-channel.service
 # Whatever starts the latch also starts GPU bring-up, so After= above always
 # has something to wait for. Wants, not Requires, for the reason given above.
+# On a boot without a GPU the IMEX unit is pulled in too and skips itself.
 Wants=nvidia-cc-ready.service nvidia-imex-channel.service
 # Until the latch is set a validly signed module still loads, so the units
 # that hand out root shells and start workloads must not run first: SSH, and
