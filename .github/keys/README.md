@@ -32,6 +32,9 @@ the `ssh` profile builds. It accepts a package only when both keys verify:
 The tag2upload key comes from Debian's `debian-tag2upload-keyring` package
 and expires on 2027-11-24. The release key comes from
 [RELEASE_KEY.asc](https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/RELEASE_KEY.asc).
+Together they prove that Debian uploaded the `.dsc` and that its orig tarball
+holds the upstream release unchanged. They prove nothing about `debian/`: that
+packaging is trusted as Debian's and reviewed in the bump PR diff.
 An upload signed with a maintainer's own key fails the script; verify that
 one against the Debian keyring by hand. To rotate either key, verify the
 replacement through the project's own channels, then update the key file and

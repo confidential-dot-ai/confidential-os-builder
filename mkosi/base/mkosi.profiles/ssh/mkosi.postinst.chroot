@@ -13,3 +13,6 @@ for package in openssh-client openssh-common openssh-server openssh-sftp-server;
 done
 mkdir -p /run/sshd
 sshd -t
+sshd -T | grep -Ei '^(kexalgorithms|hostkeyalgorithms) '
+# The package made host keys, an ML-DSA one included; each guest makes its own.
+rm -f /etc/ssh/ssh_host_*
