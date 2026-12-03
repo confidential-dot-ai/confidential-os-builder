@@ -33,9 +33,14 @@ The tag2upload key comes from Debian's `debian-tag2upload-keyring` package
 and expires on 2027-11-24. The release key comes from
 [RELEASE_KEY.asc](https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/RELEASE_KEY.asc).
 Together they prove that Debian uploaded the `.dsc` and that its orig tarball
-holds the upstream release unchanged. They prove nothing about `debian/`: that
-packaging is trusted as Debian's and reviewed in the bump PR diff.
-An upload signed with a maintainer's own key fails the script; verify that
-one against the Debian keyring by hand. To rotate either key, verify the
+holds the upstream release unchanged. They prove nothing about `debian/`, and
+a bump PR only changes the pin in `openssh.version`, so its diff shows none
+of Debian's changes. Before merging, read the Debian changelog and the
+`debian/` diff between the two versions, for example with `debdiff` or on
+[salsa.debian.org](https://salsa.debian.org/ssh-team/openssh).
+An upload signed with a maintainer's own key fails the script. Verify that
+`.dsc` with `gpgv` against the `debian-keyring` package, run the script's other
+checks by hand, and write the pin with a note in the PR naming the signer.
+To rotate either key, verify the
 replacement through the project's own channels, then update the key file and
 the fingerprint in the script together.

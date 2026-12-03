@@ -20,8 +20,12 @@ a warning.
   `sshd-socket-generator`, so `ssh.socket` listens on port 22 whatever
   `sshd_config` says.
   sshd now accepts only post-quantum hybrid key exchange
-  (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`). General-purpose
-  images also keep classical key exchange for customer clients.
+  (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`), which locks out
+  clients older than OpenSSH 9.0, paramiko, and Go `x/crypto/ssh` without
+  ML-KEM. General-purpose images are the exception: they keep classical key
+  exchange for customer clients. Another image using the `ssh` profile, such
+  as node-images or c8s node-guest, can do the same by shipping an
+  `sshd_config.d` file that sorts before `50-pq-kex.conf`.
   General-purpose guests still make only RSA, ECDSA and Ed25519 host keys.
   **Changes measurements** of every image that uses the `ssh` profile.
 - GPU images start `ssh.service`, `containerd.service` and `docker.service`

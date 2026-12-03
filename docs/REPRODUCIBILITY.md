@@ -96,8 +96,12 @@ upload, the script checks the `.dsc` signature against the tag2upload key
 and the upstream tarball signature against the OpenSSH release key. It also
 checks that Debian's orig tarball matches upstream. Then it opens a bump
 PR. Both keys are in `.github/keys/`. Debian's `debian/` packaging is not
-compared to anything: it is trusted as Debian's packaging, and the bump PR
-diff is where a reviewer sees it change.
+compared to anything, and the bump PR diff only shows the new pin: review
+Debian's changes as `.github/keys/README.md` describes.
+`BuildPackages=` in the profile's `mkosi.conf` mirrors Debian's
+`Build-Depends`; re-check it against `debian/control` on every bump.
+A maintainer-signed upload fails the script and needs the manual check in
+`.github/keys/README.md`.
 
 ### Host toolchain pinning
 
