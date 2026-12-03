@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Fails the build if apt picked any OpenSSH but the one mkosi.build.chroot
+# built, or if the shipped sshd configuration does not load.
+set -euo pipefail
+
+source "$SRCDIR/mkosi.profiles/ssh/openssh.version"
+for package in openssh-client openssh-common openssh-server openssh-sftp-server; do
+    version=$(dpkg-query --show --showformat '${Version}' "$package")
+    if [ "$version" != "$OPENSSH_VERSION" ]; then
+        echo "ssh: $package is $version, want $OPENSSH_VERSION" >&2
+        exit 1
+    fi
+done
+mkdir -p /run/sshd
+sshd -t

@@ -73,6 +73,28 @@ Two guards keep this fail-closed: `bin/lint` asserts the config shape
 fetch from a live ubuntu.com mirror — config presence alone has failed
 open before.
 
+### OpenSSH
+
+The `ssh` profile does not install Ubuntu's OpenSSH. It builds the Debian
+source package named in `mkosi/base/mkosi.profiles/ssh/openssh.version`
+inside the image build:
+
+- `mkosi.sync` fetches the `.dsc` from `deb.debian.org`, or from
+  `snapshot.debian.org` once Debian drops it, and checks its pinned SHA-256.
+  The `.dsc` pins the other source files.
+- `mkosi.build.chroot` builds the binaries without network, with build
+  dependencies from the pinned Ubuntu snapshot and a fixed build path.
+  `VolatilePackages=` installs them.
+- `mkosi.postinst.chroot` fails the build if any other OpenSSH version got
+  installed.
+
+Snapshot bumps do not update OpenSSH. The `pin watch` workflow runs
+`.github/scripts/openssh-source` weekly. When Debian unstable has a newer
+upload, the script checks the `.dsc` signature against the tag2upload key
+and the upstream tarball signature against the OpenSSH release key. It also
+checks that Debian's orig tarball matches upstream. Then it opens a bump
+PR. Both keys are in `.github/keys/`.
+
 ### Host toolchain pinning
 
 The build host's own toolchain shapes measured bytes too (#36): `ovmf`

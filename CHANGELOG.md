@@ -12,6 +12,18 @@ a warning.
 ## [Unreleased]
 
 ### Changed
+- The `ssh` profile installs OpenSSH 10.6p2 instead of Ubuntu's 10.2p1. The
+  image build compiles Debian's `1:10.6p2-1` source package, pinned by
+  SHA-256 in `mkosi/base/mkosi.profiles/ssh/openssh.version`, and installs it
+  as `1:10.6p2-1~confos1`. The `pin watch` workflow opens a bump PR for each
+  new Debian upload. Debian's package has no GSS-API support and no
+  `sshd-socket-generator`, so `ssh.socket` listens on port 22 whatever
+  `sshd_config` says.
+  sshd now accepts only post-quantum hybrid key exchange
+  (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`). General-purpose
+  images also keep classical key exchange for customer clients.
+  General-purpose guests still make only RSA, ECDSA and Ed25519 host keys.
+  **Changes measurements** of every image that uses the `ssh` profile.
 - GPU images start `ssh.service`, `containerd.service` and `docker.service`
   only after `nvidia-modules-latch.service` has set
   `kernel.modules_disabled=1`, and power off if the latch command fails.
