@@ -11,5 +11,6 @@ fi
 for binary in containerd docker dockerd runc cryptsetup mkfs.ext4 cmp; do
     command -v "$binary" >/dev/null
 done
+test -f /usr/lib/udev/rules.d/95-dm-notify.rules
 dockerd --validate --config-file=/etc/docker/daemon.json
 containerd --config /etc/containerd/config.toml config dump >/dev/null

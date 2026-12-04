@@ -171,7 +171,11 @@ printf '%s %s %s %s\\n' "$NCCL_NVLS_ENABLE" "$NCCL_CUMEM_HOST_ENABLE" "$NCCL_ENV
                     self.assertNotIn("by-label/user-data", path.read_text(errors="replace"), path)
         self.assertFalse(list((COMMON_EXTRA / "etc/systemd/system").glob("var-lib-user*")))
         tool = (COMMON_EXTRA / "usr/local/bin/confos-user-data").read_text()
-        self.assertIn("DEVICE=/dev/disk/by-id/virtio-user-data", tool)
+        self.assertIn("SERIAL=user-data", tool)
+        packages = (COMMON / "mkosi.conf").read_text()
+        for package in ("cryptsetup-bin", "dmsetup", "e2fsprogs"):
+            self.assertIn(f"\n    {package}\n", packages)
+        self.assertNotIn("/dev/disk/by-", tool)
         self.assertIn("--cipher aes-xts-plain64 --key-size 512", tool)
         self.assertNotIn("nvidia", (COMMON_EXTRA / "etc/systemd/system/docker.service.d/10-general-purpose-persistent-state.conf").read_text())
         ssh = (COMMON_EXTRA / "etc/ssh/sshd_config.d/10-opkey.conf").read_text()

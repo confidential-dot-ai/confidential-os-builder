@@ -4,7 +4,9 @@ confos-user-data against a real LUKS2 device.
 
 systemd runs as PID 1 in a container, with the shipped drop-ins, OCI-workload
 units and otelcol unit around stub container runtimes. The user-data disk is
-a loop device over a sparse file, named the way udev names the virtio disk.
+a loop device over a sparse file. confos-user-data finds the disk by its
+serial in /sys/block, so a tmpfs over /sys/block shows the loop device with a
+SCSI unit serial page, as virtio-scsi gives it, or a virtio-blk serial file.
 A seccomp rule takes AF_ALG away, as the image kernel has no userspace crypto
 API, so cryptsetup must work without it.
 
@@ -34,7 +36,7 @@ RUN apt-get update -qq \\
  && apt-get install -y -qq --no-install-recommends systemd cryptsetup-bin e2fsprogs jq python3 util-linux >/dev/null \\
  && rm -rf /var/lib/apt/lists/*
 """
-DISK = "/dev/disk/by-id/virtio-user-data"
+FAKE_BLOCK = "/run/fake-sys-block"
 RUNTIME = ("containerd.service", "docker.socket", "docker.service", "otelcol.service")
 WORKLOAD = 'ghcr.io/stefanprodan/podinfo@sha256:' + "a" * 64
 AF_ALG = 38
@@ -158,29 +160,41 @@ class UserDataTests(unittest.TestCase):
         self.assertEqual(0, docker("cp", f"{self.rootfs(workload)}/.", f"{container}:/").returncode)
         self.assertEqual(0, docker("start", container).returncode)
         self.container = container
+        self.loops[container] = []
+        self.sh(f"mkdir -p {FAKE_BLOCK} && mount --bind {FAKE_BLOCK} /sys/block")
         if disk:
-            if not (self.disk / "user-data.raw").exists():
-                self.sh("truncate -s 256M /disk/user-data.raw")
-            # The container's /dev holds no node for a loop device the host
-            # has not used yet.
-            loop_device = self.sh(
-                "device=$(losetup -f | cut -d' ' -f1) && { test -b $device || mknod $device b 7 ${device#/dev/loop}; } "
-                "&& losetup --show $device /disk/user-data.raw").stdout.strip()
-            self.loops[container] = loop_device
-            self.sh(f"mkdir -p /dev/disk/by-id && ln -sf {loop_device} {DISK}")
+            self.device = self.attach("user-data.raw", "scsi")
         result = self.sh("until test -S /run/systemd/private; do sleep 0.2; done; systemctl is-system-running --wait",
                          check=False, timeout=120)
         self.assertEqual("running", result.stdout.strip(), result.stderr + self.sh(
             "systemctl --failed --no-legend", check=False).stdout + docker("logs", container).stderr.decode()[-2000:])
         return container
 
+    def attach(self, name, bus):
+        """Attach /disk/<name> as a loop device that sysfs shows with serial user-data."""
+        if not (self.disk / name).exists():
+            self.sh(f"truncate -s 256M /disk/{name}")
+        # The container's /dev holds no node for a loop device the host
+        # has not used yet.
+        device = self.sh(
+            "device=$(losetup -f | cut -d' ' -f1) && { test -b $device || mknod $device b 7 ${device#/dev/loop}; } "
+            f"&& losetup --show $device /disk/{name}").stdout.strip()
+        self.loops[self.container].append(device)
+        entry = f"{FAKE_BLOCK}/{device.removeprefix('/dev/')}"
+        if bus == "scsi":
+            # Header, then the serial padded as QEMU may pad it.
+            self.sh(f"mkdir -p {entry}/device && printf '\\0\\200\\0\\012user-data ' > {entry}/device/vpd_pg80")
+        else:
+            self.sh(f"mkdir -p {entry} && echo user-data > {entry}/serial")
+        return device
+
     def poweroff(self, container=None):
         """Remove the container, first detaching the host-global devices it made."""
         container = container or self.container
-        loop_device = self.loops.pop(container, None)
-        if loop_device:
-            self.sh(f"umount /var/lib/user-data; cryptsetup close user-data; losetup -d {loop_device}",
-                    check=False, container=container)
+        devices = self.loops.pop(container, [])
+        if devices:
+            self.sh(f"umount /var/lib/user-data; cryptsetup close user-data; umount /sys/block; "
+                    f"losetup -d {' '.join(devices)}", check=False, container=container)
         docker("rm", "-f", container)
 
     def sh(self, script, check=True, stdin=b"", timeout=300, container=None):
@@ -230,7 +244,7 @@ class UserDataTests(unittest.TestCase):
         self.assert_runtime("active")
         self.assertEqual("running", self.sh("systemctl is-system-running").stdout.strip())
         self.assertEqual("", self.sh("ls /run | grep confos-user-data || true").stdout.strip(), "the key must not outlive the command")
-        dump = json.loads(self.sh(f"cryptsetup luksDump --dump-json-metadata {DISK}").stdout)
+        dump = json.loads(self.sh(f"cryptsetup luksDump --dump-json-metadata {self.device}").stdout)
         self.assertEqual("aes-xts-plain64", dump["segments"]["0"]["encryption"])
         self.assertEqual(64, dump["keyslots"]["0"]["key_size"])
         self.assertEqual("argon2id", dump["keyslots"]["0"]["kdf"]["type"])
@@ -271,24 +285,24 @@ class UserDataTests(unittest.TestCase):
     def test_never_mounts_what_it_did_not_format(self):
         self.boot()
         cases = {
-            "plaintext ext4": (f"mkfs.ext4 -q -L user-data {DISK}", "never mounts it unencrypted"),
-            "LUKS1": (f"cryptsetup luksFormat -q --type luks1 --pbkdf-force-iterations 1000 --key-file /tmp/key {DISK}",
+            "plaintext ext4": (f"mkfs.ext4 -q -L user-data {self.device}", "never mounts it unencrypted"),
+            "LUKS1": (f"cryptsetup luksFormat -q --type luks1 --pbkdf-force-iterations 1000 --key-file /tmp/key {self.device}",
                       "never mounts it unencrypted"),
             # Opened with the right key, this would map the disk as plaintext.
             "null cipher": (f"cryptsetup luksFormat -q --type luks2 --cipher cipher_null-ecb --key-size 0 "
-                            f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {DISK}",
+                            f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {self.device}",
                             "refusing a LUKS2 header"),
             "discards": (f"cryptsetup luksFormat -q --type luks2 --cipher aes-xts-plain64 --key-size 512 "
-                          f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {DISK} && "
-                          f"cryptsetup open --allow-discards --persistent --key-file /tmp/key {DISK} t && cryptsetup close t",
+                          f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {self.device} && "
+                          f"cryptsetup open --allow-discards --persistent --key-file /tmp/key {self.device} t && cryptsetup close t",
                           "refusing a LUKS2 header"),
             "aes-cbc": (f"cryptsetup luksFormat -q --type luks2 --cipher aes-cbc-essiv:sha256 --key-size 256 "
-                        f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {DISK}",
+                        f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {self.device}",
                         "refusing a LUKS2 header"),
         }
         for name, (make, refusal) in cases.items():
             with self.subTest(name):
-                self.sh(f"wipefs -qa {DISK}; dd if=/dev/zero of={DISK} bs=1M count=17 status=none; "
+                self.sh(f"wipefs -qa {self.device}; dd if=/dev/zero of={self.device} bs=1M count=17 status=none; "
                         f"head -c 64 /dev/urandom > /tmp/key; {make}; cp /tmp/key /tmp/disk-key")
                 result = self.sh("confos-user-data unlock < /tmp/disk-key", check=False)
                 self.assertNotEqual(0, result.returncode)
@@ -299,6 +313,19 @@ class UserDataTests(unittest.TestCase):
                 self.assert_runtime("inactive")
         self.assertEqual(0, self.sh("confos-user-data init --wipe < /tmp/disk-key", check=False).returncode)
         self.assertEqual("unlocked", self.status())
+
+    def test_finds_the_disk_on_either_bus_and_refuses_two(self):
+        self.boot(disk=False)
+        self.assertEqual("absent", self.status())
+        self.attach("blk.raw", "virtio")
+        self.succeeds(self.tool("init", key=self.key))
+        self.succeeds(self.tool("lock"))
+        self.attach("scsi.raw", "scsi")
+        for args in (("status",), ("unlock",)):
+            result = self.tool(*args, key=self.key)
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("more than one disk has serial user-data", result.stderr)
+        self.assertNotEqual(0, self.sh("test -b /dev/mapper/user-data", check=False).returncode)
 
     def test_workload_runs_with_user_data_absent_or_locked(self):
         for disk in (False, True):

@@ -117,9 +117,10 @@ For KubeVirt, attach:
   On `general-purpose-gpu` it may carry `# confos-gpu-metrics/v1`, which
   serves the GPUs' metrics on 9400 beyond loopback; see
   [GPU metrics](GPU-CC-OPERATIONS.md#6-gpu-metrics-on-port-9400-general-purpose-gpu-only).
-- Optionally, a persistent user-data disk: a blank virtio disk with serial
-  `user-data` (the guest sees `/dev/disk/by-id/virtio-user-data`). Attach it
-  as zeros: no filesystem, no label, no partition table. The guest encrypts
+- Optionally, a persistent user-data disk with serial `user-data`, on
+  virtio-scsi (as Confidential Cloud attaches it) or virtio-blk. The guest
+  finds it by that serial in sysfs and refuses to use either disk if two
+  carry it. Attach it as zeros: no filesystem, no label, no partition table. The guest encrypts
   it with a key from the tenant; see [Persistent user-data](#persistent-user-data).
   Allow at least 1 GiB: LUKS2 takes the first 16 MiB. Keep the size a multiple
   of 4 KiB. Retain the disk when replacing the VM and never reformat it during
