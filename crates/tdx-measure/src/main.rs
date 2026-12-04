@@ -769,6 +769,17 @@ fn cmd_inspect(ccel_path: &Path, tdreport_path: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// Reports whether `name` is a variable `measure --boot-vars` reads:
+/// `BootOrder`, or `Boot` and four upper-case hex digits.
+fn is_boot_var_name(name: &str) -> bool {
+    name == "BootOrder"
+        || (name.len() == 8
+            && name.starts_with("Boot")
+            && name.as_bytes()[4..]
+                .iter()
+                .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(b)))
+}
+
 fn cmd_extract_platform(ccel_path: &Path, output_dir: &Path) -> Result<()> {
     let ccel_data = fs::read(ccel_path)
         .with_context(|| format!("Failed to read CCEL: {}", ccel_path.display()))?;
@@ -798,6 +809,10 @@ fn cmd_extract_platform(ccel_path: &Path, output_dir: &Path) -> Result<()> {
             continue;
         }
         if let Some((var_name, raw_data)) = ccel::parse_uefi_variable_data(&ev.event_data) {
+            // Bail rather than skip: --platform-ccel hashes every boot variable.
+            if !is_boot_var_name(&var_name) {
+                anyhow::bail!("unexpected boot variable name {:?} in CCEL", var_name);
+            }
             let path = boot_dir.join(format!("{}.bin", var_name));
             fs::write(&path, raw_data)?;
             println!("  {} ({} bytes)", var_name, raw_data.len());
@@ -900,5 +915,98 @@ mod tests {
     fn test_parse_memory_size_overflow() {
         // u64::MAX / 1024^4 would overflow
         assert!(parse_memory_size("99999999999T").is_err());
+    }
+
+    #[test]
+    fn test_is_boot_var_name() {
+        let cases = [
+            ("BootOrder", true),
+            ("Boot0001", true),
+            ("Boot00AF", true),
+            ("Boot00af", false),
+            ("", false),
+            ("Boot", false),
+            ("Boot001", false),
+            ("Boot0001x", false),
+            ("../Boot0001", false),
+            ("/tmp/Boot0001", false),
+            ("Boot/001", false),
+            ("..", false),
+            ("BootOrder/..", false),
+        ];
+        for (name, want) in cases {
+            assert_eq!(is_boot_var_name(name), want, "is_boot_var_name({name:?})");
+        }
+    }
+
+    fn uefi_variable_data(name: &str, data: &[u8]) -> Vec<u8> {
+        let name: Vec<u16> = name.encode_utf16().collect();
+        let mut buf = vec![0u8; 16];
+        buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
+        for unit in name {
+            buf.extend_from_slice(&unit.to_le_bytes());
+        }
+        buf.extend_from_slice(data);
+        buf
+    }
+
+    /// A CCEL holding a separator, the three ACPI events and the
+    /// `BootOrder` and `var_name` boot variables, all on RTMR[0].
+    fn ccel_with_boot_var(var_name: &str) -> Vec<u8> {
+        let mut buf = vec![0u8; 32];
+        buf[4..8].copy_from_slice(&3u32.to_le_bytes());
+        let mut events = vec![(0x4u32, Vec::new())];
+        events.extend((0..3).map(|_| (0xa, Vec::new())));
+        events.push((0x8000_0002, uefi_variable_data("BootOrder", &[1, 0])));
+        events.push((0x8000_0002, uefi_variable_data(var_name, b"payload")));
+        for (event_type, data) in events {
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&event_type.to_le_bytes());
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&0x000Cu16.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 48]);
+            buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&data);
+        }
+        buf
+    }
+
+    #[test]
+    fn test_extract_platform_rejects_path_in_variable_name() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tdx-measure-extract-platform-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        // Nested so an escaping write still lands inside tmp.
+        let output = tmp.join("a").join("b");
+        let absolute = tmp.join("abs");
+        let cases = [
+            ("../../escaped", tmp.join("a").join("escaped.bin")),
+            (absolute.to_str().unwrap(), tmp.join("abs.bin")),
+        ];
+        for (name, escaped) in cases {
+            let ccel = tmp.join("ccel.bin");
+            fs::write(&ccel, ccel_with_boot_var(name)).unwrap();
+            let result = cmd_extract_platform(&ccel, &output);
+            assert!(
+                result.is_err(),
+                "cmd_extract_platform with variable {name:?} = Ok, want Err"
+            );
+            assert!(
+                !escaped.exists(),
+                "cmd_extract_platform with variable {name:?} wrote {}",
+                escaped.display()
+            );
+        }
+
+        let ccel = tmp.join("ccel.bin");
+        fs::write(&ccel, ccel_with_boot_var("Boot0001")).unwrap();
+        cmd_extract_platform(&ccel, &output).unwrap();
+        let written = fs::read(output.join("boot-vars").join("Boot0001.bin")).unwrap();
+        assert_eq!(written, b"payload");
+        fs::remove_dir_all(&tmp).unwrap();
     }
 }
