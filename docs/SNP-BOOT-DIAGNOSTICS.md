@@ -11,11 +11,21 @@ The existing `Test` workflow can also call it from a reviewed branch: enable
 This permits testing the new workflow before it is merged; normal push and pull
 request runs do not build or publish a diagnostic image.
 
-Supply a full reviewed builder commit. The default is the source tag of the
-accepted general-purpose image used for the failing launch. The workflow records
-that source separately from the workflow revision and composes the existing
-general-purpose and dev kernel fragments. It builds one 2-vCPU, 8-GiB SNP variant
-with the existing dev profile. These are diagnostic parameters, not fleet limits.
+Supply a full reviewed builder commit; there is no default. A run on the default
+branch accepts only commits in that branch's history, because its caches and
+OIDC identity are the ones publishing builds trust. To diagnose another commit,
+such as a pull request head or the source of a branch-built image, dispatch the
+workflow from a branch that contains it.
+
+A `gate` job checks the inputs before anything else runs. The `build` job runs
+the selected source with read-only package access. The `publish` job runs only
+the workflow revision, verifies the build artifact, and alone holds the package
+write, OIDC and attestation permissions.
+
+The workflow records the selected source separately from the workflow revision
+and composes the existing general-purpose and dev kernel fragments. It builds
+one 2-vCPU, 8-GiB SNP variant with the existing dev profile. These are
+diagnostic parameters, not fleet limits.
 
 The dev profile enables the serial console and passwordless root access through
 that console. Use the result only for an isolated disposable test with generated
@@ -36,10 +46,12 @@ published CDI image before the publication is accepted.
 
 To retry publication without rebuilding a kernel, supply `artifact_run_id`
 (`diagnostic_artifact_run_id` through `Test`) for attempt 1 of a retained build
-in this repository. The workflow verifies its original source receipt,
-reference manifest and disk, UKI and IGVM hashes before using the current
-publisher. It records build and publisher revisions separately and creates
-new unique tags; guest measurements and production aliases remain unchanged.
+in this repository. On the default branch, that build must come from a
+default-branch dispatch of this repository. The workflow verifies its original
+source receipt, reference manifest and disk, UKI and IGVM hashes before using
+the current publisher. It records build and publisher revisions separately and
+creates new unique tags; guest measurements and production aliases remain
+unchanged.
 
 Run the maintained Cloud minimal-launch fixture with the candidate's separately
 reviewed manifest, then read its native serial log to locate the boot failure.
