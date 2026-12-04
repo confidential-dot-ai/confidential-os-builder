@@ -164,7 +164,7 @@ mkdir -p /sysroot/run/dbus /sysroot/var/log/journal
 # the (untrusted) host that delivered the key. The launcher attaches a
 # KubeVirt secret disk labelled "opkeydata" (an ISO9660 filesystem, same
 # mechanism as cloud-init's "cidata") containing one file, `pubkey` — the raw
-# operator public key. Two per-platform arms (c8s#331):
+# operator public key. One arm per platform (c8s#331):
 #
 #   TDX: hash the key (SHA-384) and extend into RTMR[3] — the one
 #   guest-controllable measurement register — via the tdx_guest sysfs.
@@ -184,8 +184,11 @@ mkdir -p /sysroot/run/dbus /sysroot/var/log/journal
 #   the PSP through the measured kernel — the same trust class as the TDX
 #   sysfs. A keyless launch carries all-zero HOSTDATA, which no sha256
 #   output equals, so a host that stripped the launcher-side binding is
-#   caught here. HOSTDATA is 32 bytes at offset 192 in every accepted
-#   report version.
+#   caught here. Without a disk the check runs the other way: HOSTDATA must
+#   be all zero, or the launcher committed a key the host withheld, and the
+#   guest powers off. Every SNP boot therefore reads the report, with or
+#   without a disk, and powers off if it cannot. HOSTDATA is 32 bytes at
+#   offset 192 in every accepted report version.
 #
 # The initrd is the single place the key is hashed: it binds the hash of the
 # exact bytes it stages, and in-guest consumers trust that staged copy on this

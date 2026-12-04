@@ -67,8 +67,13 @@ For launch-time HOST_DATA, append `,host-data=<base64>` to the
 `sev-snp-guest` object. `confos run --host-data <HEX>` accepts the same 32
 bytes as 64 lowercase hex characters. An `opkeydata` launch requires
 HOST_DATA to equal `SHA-256(pubkey)` over the exact file bytes on that volume;
-a launch without that volume requires HOST_DATA to be unset (all zero).
-Otherwise the guest powers off instead of booting. The launch digest and the
+a launch without that volume requires HOST_DATA to be 32 zero bytes, which is
+what omitting `host-data=` gives. The guest compares the value, so any other
+value powers it off instead of booting. To make the comparison, every SNP
+guest reads its own report through ConfigFS-TSM before it mounts the root,
+with or without the volume; a guest that cannot read it prints
+`FATAL: launch binding failed: read HOSTDATA from a ConfigFS-TSM report failed`
+and powers off. The launch digest and the
 manifest do not cover HOST_DATA: publish its expected value to verifiers with
 the reference measurements ([VERIFYING.md](VERIFYING.md#operator-key-binding)).
 

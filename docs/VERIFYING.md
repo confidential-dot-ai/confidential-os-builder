@@ -275,8 +275,7 @@ table's value is the one a quote reports. The OCI workload line of a
 its own. If you add software that extends `RTMR[3]` at runtime, the quote
 reports the table's value with those extends applied in order.
 `tdx-measure rtmr3` does not compute that: it starts from 48 zero bytes and
-models only the workload-image extends of `rtmr3-hook`, without the
-initrd's key extend.
+encodes only workload-image digests, without the initrd's key extend.
 
 On SEV-SNP the host sets `HOST_DATA` at launch (QEMU `host-data=`). The
 launch digest and the manifest do not cover it.
