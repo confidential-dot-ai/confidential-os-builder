@@ -147,7 +147,8 @@ When a verifier follows [VERIFYING.md](VERIFYING.md) and the checks pass:
   `/etc/confai` points to the `/run/confai` directory that holds the staged
   operator key. The initrd binds those bytes to RTMR[3] or HOSTDATA before
   switch_root and bind-mounts the directory read-only against ordinary
-  replacement; consumers trust the file on that basis alone.
+  replacement. No in-guest consumer checks the file again: each reads the
+  staged copy, which is the bytes the evidence describes, whoever wrote them.
   `/etc/resolv.conf` points to systemd-resolved's stub under `/run`.
 - **A launch binding the guest cannot check powers it off** — the host
   supplies the `opkeydata` disk and, on SNP, HOSTDATA. A guest powers off

@@ -255,13 +255,25 @@ powers the guest off when it cannot:
 | Platform | Field | Guest staged a `pubkey` file | Guest staged no file |
 |---|---|---|---|
 | SEV-SNP | `HOST_DATA` | `SHA-256(pubkey)` | 32 zero bytes |
-| TDX | `RTMR[3]` after the initrd | `SHA-384(48 zero bytes ‖ SHA-384(pubkey))` | 48 zero bytes |
+| TDX | `RTMR[3]` after the initrd's one extend | `SHA-384(48 zero bytes ‖ SHA-384(pubkey))` | 48 zero bytes |
 
 `RTMR[3]` starts at 48 zero bytes, and extending it with 48 bytes `d` sets it
 to `SHA-384(RTMR[3] ‖ d)`. The initrd extends it once, with
-`d = SHA-384(pubkey)`, before anything else does. For an image that extends
-`RTMR[3]` again at runtime, apply that image's extends to the table's value,
-in order, and compare the result.
+`d = SHA-384(pubkey)`, before anything else does. To compute the expected
+value for a `pubkey` file:
+
+```sh
+{ head -c 48 /dev/zero; sha384sum < pubkey | cut -d' ' -f1 | xxd -r -p; } | sha384sum
+```
+
+No image this repository builds extends `RTMR[3]` after the initrd, so the
+table's value is the one a quote reports. The OCI workload line of a
+`general-purpose` guest is part of the `pubkey` file and adds no extend of
+its own. If you add software that extends `RTMR[3]` at runtime, the quote
+reports the table's value with those extends applied in order.
+`tdx-measure rtmr3` does not compute that: it starts from 48 zero bytes and
+models only the workload-image extends of `rtmr3-hook`, without the
+initrd's key extend.
 
 On SEV-SNP the host sets `HOST_DATA` at launch (QEMU `host-data=`). The
 launch digest and the manifest do not cover it.

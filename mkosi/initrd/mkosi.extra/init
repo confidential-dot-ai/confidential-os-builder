@@ -170,6 +170,9 @@ mkdir -p /sysroot/run/dbus /sysroot/var/log/journal
 #   guest-controllable measurement register — via the tdx_guest sysfs.
 #   Extend semantics: RTMR_new = SHA384(RTMR_old || data48), so the operator
 #   verifies rtmr3 == SHA384(0x00*48 || SHA384(op_pub)) offline.
+#   The guest counts as TDX when the measured kernel exposes the tdx_guest
+#   measurements directory. There is no writability pre-check on the rtmr3
+#   node: an extend that cannot happen fails at the write and powers off.
 #
 #   SNP: no runtime-extend register exists, so the binding is inverted — the
 #   launcher committed sha256(pubkey) into the report's immutable HOSTDATA
@@ -206,6 +209,12 @@ mkdir -p /sysroot/run/dbus /sysroot/var/log/journal
 # no opkeydata disk where the launcher committed nothing (TDX, SNP with
 # all-zero HOSTDATA, or a guest with no attestation interface). Every other
 # outcome powers the guest off.
+# The criterion for any new arm: never switch_root with host-supplied key
+# bytes whose binding was not made or checked, and never ignore a commitment
+# the launcher made. With no disk and no commitment there is nothing to check,
+# so that boot is allowed; a disk with no attestation interface cannot be
+# bound, so it is fatal. Power off, not reboot, because a reboot hands the
+# host a retry loop.
 fail_binding() {
     echo "FATAL: launch binding failed: $1" >&2
     echo o > /proc/sysrq-trigger
