@@ -4,9 +4,11 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -152,16 +154,14 @@ printf '%s %s %s %s\\n' "$NCCL_NVLS_ENABLE" "$NCCL_CUMEM_HOST_ENABLE" "$NCCL_ENV
         state = (COMMON_EXTRA / "usr/lib/confai/state.d/40-general-purpose-package-manager.conf").read_text()
         self.assertEqual([line for line in state.splitlines() if line and not line.startswith("#")], ["boot", "etc", "opt", "usr"])
         docker = json.loads((COMMON_EXTRA / "etc/docker/daemon.json").read_text())
-        self.assertEqual(docker["data-root"], "/var/lib/user-data/docker")
+        self.assertEqual(docker["data-root"], "/var/lib/container-store/docker")
         self.assertTrue(docker["features"]["cdi"])
         self.assertEqual(str(docker["mtu"]), docker["default-network-opts"]["bridge"]["com.docker.network.driver.mtu"])
         network = (COMMON_EXTRA / "etc/systemd/network/70-container-veth.network").read_text()
         self.assertIn("Kind=veth bridge", network)
         self.assertIn("Unmanaged=yes", network)
-        for unit in ("docker.service.d/10-general-purpose-persistent-state.conf", "containerd.service.d/10-general-purpose-persistent-state.conf"):
-            self.assertIn("RequiresMountsFor=/var/lib/user-data", (COMMON_EXTRA / "etc/systemd/system" / unit).read_text())
         self.assertIn("What=/dev/disk/by-label/user-data", (COMMON_EXTRA / "etc/systemd/system/var-lib-user\\x2ddata.mount").read_text())
-        self.assertNotIn("nvidia", (COMMON_EXTRA / "etc/systemd/system/docker.service.d/10-general-purpose-persistent-state.conf").read_text())
+        self.assertNotIn("nvidia", (COMMON_EXTRA / "etc/systemd/system/docker.service.d/10-general-purpose-container-store.conf").read_text())
         ssh = (COMMON_EXTRA / "etc/ssh/sshd_config.d/10-opkey.conf").read_text()
         self.assertIn("AuthorizedKeysFile /run/confai/operator-pubkey .ssh/authorized_keys", ssh)
         self.assertIn("PasswordAuthentication no", ssh)
@@ -243,7 +243,7 @@ printf '%s %s %s %s\\n' "$NCCL_NVLS_ENABLE" "$NCCL_CUMEM_HOST_ENABLE" "$NCCL_ENV
                      "--log-opt max-size=10m", "--log-opt max-file=3"):
             self.assertIn(flag, service)
         self.assertNotIn("|overlay|", node)
-        self.assertIn("var/lib/user-data/docker/.+", node)
+        self.assertIn("var/lib/container-store/.+", node)
         for config in (otel, gpu_otel):
             self.assertIn("limit_mib: 384", config)
             self.assertIn("spike_limit_mib: 96", config)
@@ -278,6 +278,76 @@ printf '%s %s %s %s\\n' "$NCCL_NVLS_ENABLE" "$NCCL_CUMEM_HOST_ENABLE" "$NCCL_ENV
             self.assertIn("Incremental=false", conf)
         for tree in ("base", "initrd"):
             self.assertIn("OutputDirectory=mkosi.output", (ROOT / "mkosi" / tree / "mkosi.conf").read_text())
+
+
+class ContainerStateTests(unittest.TestCase):
+    """Container state never lives on the host-supplied user-data disk."""
+
+    PROFILES = ROOT / "mkosi/base/mkosi.profiles"
+    STORE_UNIT = "general-purpose-container-store.service"
+
+    def test_runtime_roots_are_on_the_container_store(self):
+        docker = json.loads((COMMON_EXTRA / "etc/docker/daemon.json").read_text())
+        containerd = tomllib.loads((COMMON_EXTRA / "etc/containerd/config.toml").read_text())
+        self.assertEqual(docker["data-root"], "/var/lib/container-store/docker")
+        self.assertEqual(containerd["root"], "/var/lib/container-store/containerd")
+
+    def test_runtimes_require_the_store_and_not_user_data(self):
+        for name in ("docker", "containerd"):
+            drop_in = (COMMON_EXTRA / f"etc/systemd/system/{name}.service.d/10-general-purpose-container-store.conf").read_text().splitlines()
+            self.assertIn(f"Requires={self.STORE_UNIT}", drop_in)
+            self.assertTrue([line for line in drop_in if line.startswith("After=") and self.STORE_UNIT in line.removeprefix("After=").split()], name)
+        drop_ins = list(self.PROFILES.glob("*/mkosi.extra/etc/systemd/system/docker.service.d/*.conf"))
+        drop_ins += self.PROFILES.glob("*/mkosi.extra/etc/systemd/system/containerd.service.d/*.conf")
+        self.assertTrue(drop_ins)
+        for path in drop_ins:
+            self.assertNotIn("user-data", path.read_text(), path)
+
+    def test_store_unit_cannot_be_skipped_or_hidden(self):
+        # A skipped unit satisfies Requires=, and a private mount namespace
+        # would hide the store from the runtimes.
+        unit = (COMMON_EXTRA / "usr/lib/systemd/system" / self.STORE_UNIT).read_text().splitlines()
+        self.assertIn("Before=containerd.service docker.service", unit)
+        self.assertIn("ExecStart=/usr/lib/confai/general-purpose-container-store", unit)
+        for prefix in ("Condition", "Assert", "PrivateMounts", "PrivateTmp", "ProtectSystem", "ProtectHome",
+                       "ReadOnlyPaths", "ReadWritePaths", "TemporaryFileSystem", "BindPaths", "MountFlags", "RootDirectory"):
+            self.assertFalse([line for line in unit if line.startswith(prefix)], prefix)
+
+    def test_only_the_mount_itself_names_user_data(self):
+        allowed = {
+            "etc/systemd/system/var-lib-user\\x2ddata.mount",
+            "etc/systemd/system/var-lib-user\\x2ddata.automount",
+            "usr/lib/tmpfiles.d/general-purpose.conf",
+            "etc/profile.d/90-immutable-root.sh",
+        }
+        named = []
+        for extra in self.PROFILES.glob("*/mkosi.extra"):
+            for path in extra.rglob("*"):
+                if path.is_file() and not path.is_symlink() and b"/var/lib/user-data" in path.read_bytes():
+                    named.append(str(path.relative_to(extra)))
+        self.assertEqual(sorted(set(named) - allowed), [])
+
+    def test_user_data_stays_mounted_as_plain_data(self):
+        mount = (COMMON_EXTRA / "etc/systemd/system/var-lib-user\\x2ddata.mount").read_text().splitlines()
+        self.assertIn("Options=nodev,nosuid", mount)
+        preset = (COMMON_EXTRA / "usr/lib/systemd/system-preset/20-general-purpose.preset").read_text().splitlines()
+        self.assertIn("enable var-lib-user\\x2ddata.automount", preset)
+
+    @unittest.skipUnless(shutil.which("systemctl"), "needs systemctl")
+    def test_preset_enables_the_user_data_automount(self):
+        # Preset lines are globs; check the escaped name really matches.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            system = root / "etc/systemd/system"
+            system.mkdir(parents=True)
+            for name in ("var-lib-user\\x2ddata.mount", "var-lib-user\\x2ddata.automount"):
+                shutil.copy(COMMON_EXTRA / "etc/systemd/system" / name, system / name)
+            presets = root / "usr/lib/systemd/system-preset"
+            presets.mkdir(parents=True)
+            shutil.copy(COMMON_EXTRA / "usr/lib/systemd/system-preset/20-general-purpose.preset", presets)
+            (presets / "99-default.preset").write_text("disable *\n")
+            subprocess.run(["systemctl", f"--root={root}", "preset-all"], capture_output=True, check=True)
+            self.assertTrue((system / "multi-user.target.wants/var-lib-user\\x2ddata.automount").is_symlink())
 
 
 class GpuModuleLatchTests(unittest.TestCase):

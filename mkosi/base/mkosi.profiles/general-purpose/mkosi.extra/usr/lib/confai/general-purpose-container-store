@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Mount the container store that Docker and containerd keep their state in.
+
+The store holds image content, unpacked layers and container writable
+layers. It lives on the encrypted scratch disk, or in RAM without one, and
+starts empty every boot: every image is pulled again and checked against its
+digest, and nothing the host wrote to a disk while the guest was off runs.
+
+/var is an overlay, and overlayfs (Docker's overlay2, containerd's overlayfs
+snapshotter) cannot use another overlay as its upper layer, so the store is
+its own mount: a directory of the scratch filesystem the initrd made, bound
+below the scratch filesystem's top level, or a tmpfs. Neither carries nosuid,
+nodev or noexec, since container root filesystems live there.
+"""
+
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+STORE = "/var/lib/container-store"
+# The initrd's name for the dm-crypt mapping of the confai-scratch disk.
+SCRATCH = "scratch"
+# Beside the initrd's numbered overlay directories at the top level.
+SUBDIRECTORY = "container-store"
+
+
+def mount_points(mountinfo):
+    with open(mountinfo, encoding="utf-8") as f:
+        return {line.split()[4].encode().decode("unicode_escape") for line in f if line.strip()}
+
+
+def scratch_device(sys_block):
+    """The /dev name of the scratch mapping, or None without a scratch disk."""
+    for name in sorted(Path(sys_block).glob("dm-*/dm/name")):
+        if name.read_text(encoding="utf-8").strip() == SCRATCH:
+            return "/dev/" + name.parent.parent.name
+    return None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--store", default=STORE)
+    parser.add_argument("--sys-block", default="/sys/block")
+    parser.add_argument("--run", default="/run")
+    parser.add_argument("--mountinfo", default="/proc/self/mountinfo")
+    parser.add_argument("--mount", default="/usr/bin/mount")
+    parser.add_argument("--umount", default="/usr/bin/umount")
+    args = parser.parse_args(argv)
+
+    if args.store in mount_points(args.mountinfo):
+        return 0
+    os.makedirs(args.store, mode=0o711, exist_ok=True)
+    device = scratch_device(args.sys_block)
+    if device is None:
+        subprocess.run([args.mount, "-t", "tmpfs", "-o", "mode=0711", "tmpfs", args.store], check=True)
+        print(f"general-purpose-container-store: {args.store} is a RAM tmpfs (no scratch disk)", flush=True)
+        return 0
+    staging = tempfile.mkdtemp(prefix=".container-store-", dir=args.run)
+    try:
+        subprocess.run([args.mount, device, staging], check=True)
+        try:
+            os.makedirs(os.path.join(staging, SUBDIRECTORY), mode=0o711, exist_ok=True)
+            subprocess.run([args.mount, "--bind", os.path.join(staging, SUBDIRECTORY), args.store], check=True)
+        finally:
+            subprocess.run([args.umount, staging], check=True)
+    finally:
+        os.rmdir(staging)
+    print(f"general-purpose-container-store: {args.store} is on encrypted scratch ({device})", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f"general-purpose-container-store: {e}", file=sys.stderr)
+        sys.exit(1)

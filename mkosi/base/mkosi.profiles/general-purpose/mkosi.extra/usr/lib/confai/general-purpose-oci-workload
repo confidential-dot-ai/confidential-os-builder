@@ -13,15 +13,14 @@ and "env" (an object of strings). Because the line sits in the bound file, a
 verifier that checks the launch binding has checked the workload too.
 
 Without the line this does nothing, and the guest is the usual
-general-purpose environment. With it:
+general-purpose environment. With it, `start` (after docker.service) pulls
+the image by digest and runs it as the container `confos-workload` on the
+host network, with the guest's GPUs when the guest has NVIDIA CDI devices.
 
-  prepare  (before docker.service) moves Docker's data root from the
-           host-readable user-data disk to /var/lib/docker-scratch, on the
-           encrypted scratch disk (or the RAM tmpfs without one), so every
-           boot pulls the image again and Docker checks its digest.
-  start    (after docker.service) pulls the image by digest and runs it as
-           the container `confos-workload` on the host network, with the
-           guest's GPUs when the guest has NVIDIA CDI devices.
+Docker and containerd keep all their state in the container store that
+general-purpose-container-store mounts on encrypted scratch (or in RAM)
+every boot, so every boot pulls the image again and checks its digest.
+`start` refuses to pull unless both runtimes are running from that store.
 
 The launch disk is host-visible: the line holds no secret, and registries
 are pulled anonymously.
@@ -33,11 +32,11 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
+import tomllib
 
 MARKER = "# confos-oci-workload/v1 "
 CONTAINER = "confos-workload"
-DATA_ROOT = "/var/lib/docker-scratch"
+STORE = "/var/lib/container-store"
 GPU_CDI_SPEC = "/var/run/cdi/nvidia.yaml"
 # A registry host (with a dot, a port or localhost), a lowercase repository
 # path, and a digest. A tag is never enough: the digest is what is bound.
@@ -87,25 +86,27 @@ def workload(pubkey_path):
     return {"image": image, "command": command, "env": env}
 
 
-def prepare(daemon_json):
-    """Point Docker's data root at encrypted scratch, keeping every other setting."""
-    try:
-        with open(daemon_json, encoding="utf-8") as f:
-            config = json.load(f)
-    except FileNotFoundError:
-        config = {}
-    if config.get("data-root") == DATA_ROOT:
-        return
-    # dockerd creates the data root itself.
-    config["data-root"] = DATA_ROOT
-    directory = os.path.dirname(daemon_json) or "."
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".daemon.json.")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
-        f.write("\n")
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, daemon_json)
+def mount_points(mountinfo):
+    with open(mountinfo, encoding="utf-8") as f:
+        return {line.split()[4].encode().decode("unicode_escape") for line in f if line.strip()}
+
+
+def check_store(store, containerd_config, mountinfo, docker_bin):
+    """Refuse a runtime whose state is not in the container store mounted this boot."""
+    if store not in mount_points(mountinfo):
+        raise Invalid(f"{store} is not mounted")
+    with open(containerd_config, "rb") as f:
+        root = tomllib.load(f).get("root")
+    if root != f"{store}/containerd":
+        raise Invalid(f"containerd's root is {root}, not {store}/containerd")
+    # The store starts empty every boot: only a containerd that started on
+    # it has written its metadata there.
+    if not os.path.exists(f"{store}/containerd/io.containerd.metadata.v1.bolt/meta.db"):
+        raise Invalid(f"containerd is not running from {store}/containerd")
+    info = subprocess.run([docker_bin, "info", "--format", "{{.DockerRootDir}}"], check=True,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+    if info.stdout.strip() != f"{store}/docker":
+        raise Invalid(f"Docker's root is {info.stdout.strip()}, not {store}/docker")
 
 
 def docker(docker_bin, *args, check=True):
@@ -128,23 +129,23 @@ def start(spec, docker_bin, gpu_cdi_spec):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("step", choices=["prepare", "start"])
+    parser.add_argument("step", choices=["start"])
     parser.add_argument("--pubkey", default="/run/confai/operator-pubkey")
-    parser.add_argument("--daemon-json", default="/etc/docker/daemon.json")
+    parser.add_argument("--store", default=STORE)
+    parser.add_argument("--containerd-config", default="/etc/containerd/config.toml")
+    parser.add_argument("--mountinfo", default="/proc/self/mountinfo")
     parser.add_argument("--docker", default="/usr/bin/docker")
     parser.add_argument("--gpu-cdi-spec", default=GPU_CDI_SPEC)
     args = parser.parse_args(argv)
     try:
         spec = workload(args.pubkey)
-    except Invalid as e:
+        if spec is None:
+            return 0
+        check_store(args.store, args.containerd_config, args.mountinfo, args.docker)
+    except (Invalid, OSError, tomllib.TOMLDecodeError) as e:
         print(f"general-purpose-oci-workload: {e}", file=sys.stderr)
         return 1
-    if spec is None:
-        return 0
-    if args.step == "prepare":
-        prepare(args.daemon_json)
-    else:
-        start(spec, args.docker, args.gpu_cdi_spec)
+    start(spec, args.docker, args.gpu_cdi_spec)
     return 0
 
 

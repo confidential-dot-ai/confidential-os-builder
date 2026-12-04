@@ -2,6 +2,6 @@ enable general-purpose-ssh-host-keys.service
 enable general-purpose-attest.service
 enable containerd.service
 enable docker.service
+enable var-lib-user\x2ddata.automount
 enable systemd-timesyncd.service
-enable general-purpose-oci-workload-prepare.service
 enable general-purpose-oci-workload.service

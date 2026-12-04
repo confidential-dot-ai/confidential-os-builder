@@ -1,0 +1,12 @@
+[Unit]
+Description=Mount Docker and containerd state on encrypted scratch
+Documentation=https://github.com/confidential-dot-ai/confidential-os-builder/blob/main/docs/GENERAL-PURPOSE.md#container-state
+# containerd and docker require this unit from their drop-ins. It has no
+# condition, since a skipped unit would satisfy that requirement, and no
+# mount sandboxing, which would hide the store from them.
+Before=containerd.service docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/confai/general-purpose-container-store
+RemainAfterExit=yes
