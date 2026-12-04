@@ -185,8 +185,9 @@ mkdir -p /sysroot/run/dbus /sysroot/var/log/journal
 #   sysfs. A keyless launch carries all-zero HOSTDATA, which no sha256
 #   output equals, so a host that stripped the launcher-side binding is
 #   caught here. Without a disk the check runs the other way: HOSTDATA must
-#   be all zero, or the launcher committed a key the host withheld, and the
-#   guest powers off. Every SNP boot therefore reads the report, with or
+#   be all zero. Any other value powers the guest off, whether the launcher
+#   committed a key the host then withheld or simply set a value with no
+#   disk. Every SNP boot therefore reads the report, with or
 #   without a disk, and powers off if it cannot. HOSTDATA is 32 bytes at
 #   offset 192 in every accepted report version.
 #

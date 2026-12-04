@@ -395,6 +395,11 @@ class LaunchBindingTests(unittest.TestCase):
             self.assert_powers_off(
                 f"no opkeydata disk but HOSTDATA is {self.PUBKEY_SHA256.hex()}")
 
+    def test_snp_without_key_disk_powers_off_when_the_report_cannot_be_read(self):
+        launch_snp(bytes(32))
+        (TSM_REPORT / "outblob").unlink()
+        self.assert_powers_off("read HOSTDATA from a ConfigFS-TSM report failed")
+
     def test_outside_a_tee_boots_unbound_only_without_key_disk(self):
         clear_platform()
         with self.subTest(key_disk=False):
