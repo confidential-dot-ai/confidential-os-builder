@@ -142,7 +142,7 @@ def main(argv=None):
         if spec is None:
             return 0
         check_store(args.store, args.containerd_config, args.mountinfo, args.docker)
-    except (Invalid, OSError, tomllib.TOMLDecodeError) as e:
+    except (Invalid, OSError, subprocess.CalledProcessError, tomllib.TOMLDecodeError) as e:
         print(f"general-purpose-oci-workload: {e}", file=sys.stderr)
         return 1
     start(spec, args.docker, args.gpu_cdi_spec)

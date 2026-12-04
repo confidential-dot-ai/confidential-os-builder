@@ -119,7 +119,7 @@ class RunnerTests(unittest.TestCase):
         self.calls = self.dir / "calls"
         self.docker = self.dir / "docker"
         self.docker.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {self.calls}\n'
-                               f'[ "$1" != info ] || cat {self.docker_root}\n'
+                               f'[ "$1" != info ] || exec cat {self.docker_root}\n'
                                f'[ "$1" != pull ] || [ ! -e {self.dir}/pull-fails ]\n')
         self.docker.chmod(0o755)
         self.gpu = self.dir / "nvidia.yaml"
@@ -154,6 +154,7 @@ class RunnerTests(unittest.TestCase):
                 'version = 2\nroot = "/var/lib/user-data/containerd"\n'),
             "containerd not started on the store": lambda: shutil.rmtree(self.containerd_root),
             "docker root on user-data": lambda: self.docker_root.write_text("/var/lib/user-data/docker\n"),
+            "docker not answering": lambda: self.docker_root.unlink(),
         }
         for name, break_store in cases.items():
             with self.subTest(name):
