@@ -235,6 +235,9 @@ class UserDataTests(unittest.TestCase):
         self.assertEqual(64, dump["keyslots"]["0"]["key_size"])
         self.assertEqual("argon2id", dump["keyslots"]["0"]["kdf"]["type"])
         self.sh("echo kept > /var/lib/user-data/file")
+        # otelcol follows Docker through a restart, as after a crash.
+        self.sh("systemctl restart docker.service")
+        self.assert_runtime("active")
         self.assertNotEqual(0, self.tool("init", "--wipe", key=self.key).returncode)
 
         self.succeeds(self.tool("lock"))
@@ -275,6 +278,10 @@ class UserDataTests(unittest.TestCase):
             "null cipher": (f"cryptsetup luksFormat -q --type luks2 --cipher cipher_null-ecb --key-size 0 "
                             f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {DISK}",
                             "refusing a LUKS2 header"),
+            "discards": (f"cryptsetup luksFormat -q --type luks2 --cipher aes-xts-plain64 --key-size 512 "
+                          f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {DISK} && "
+                          f"cryptsetup open --allow-discards --persistent --key-file /tmp/key {DISK} t && cryptsetup close t",
+                          "refusing a LUKS2 header"),
             "aes-cbc": (f"cryptsetup luksFormat -q --type luks2 --cipher aes-cbc-essiv:sha256 --key-size 256 "
                         f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {DISK}",
                         "refusing a LUKS2 header"),

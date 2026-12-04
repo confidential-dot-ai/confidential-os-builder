@@ -72,7 +72,7 @@ read_key() {
 # The host can rewrite the disk at any time, so check a copy of the header in
 # RAM and open with that copy. A header the host wrote could otherwise use
 # cipher_null, whose keyslot opens with any key and gives the host the volume
-# key.
+# key, and allow-discards would show the host which blocks are free.
 open_disk() {
     local header=$workdir/header
     cryptsetup luksHeaderBackup --batch-mode "$DEVICE" --header-backup-file "$header"
@@ -82,6 +82,7 @@ open_disk() {
         and (.keyslots | length) >= 1
         and all(.keyslots[]; .type == "luks2" and .key_size == 64 and .area.encryption == "aes-xts-plain64")
         and ((.config.requirements // {}) | length) == 0
+        and ((.config.flags // []) | length) == 0
     ' >/dev/null || die "refusing a LUKS2 header that is not aes-xts-plain64 with 512-bit keys"
     cryptsetup open --type luks2 --header "$header" --key-file "$key" "$DEVICE" "$NAME" ||
         die "could not open the disk: wrong key, or a header this key did not make"
