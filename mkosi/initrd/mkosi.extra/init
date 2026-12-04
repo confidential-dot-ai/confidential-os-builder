@@ -220,7 +220,9 @@ mkdir -p /sysroot/run/dbus /sysroot/var/log/journal
 # host a retry loop.
 fail_binding() {
     echo "FATAL: launch binding failed: $1" >&2
-    echo o > /proc/sysrq-trigger
+    # A kernel without sysrq rejects the write. Go on to the wait even so: a
+    # guest that stalls here has not booted, and one that exits has rebooted.
+    echo o > /proc/sysrq-trigger || true
     # sysrq-o powers off from a workqueue; PID 1 must never exit, or the kernel
     # panics and reboots.
     exec sleep "$POWER_OFF_WAIT_SECONDS"

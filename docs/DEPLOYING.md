@@ -70,7 +70,7 @@ HOST_DATA to equal `SHA-256(pubkey)` over the exact file bytes on that volume;
 a launch without that volume requires HOST_DATA to be 32 zero bytes, which is
 what omitting `host-data=` gives. The guest compares the value, so any other
 value powers it off instead of booting. To make the comparison, every SNP
-guest reads its own report through ConfigFS-TSM before it mounts the root,
+guest reads its own report through ConfigFS-TSM in the initrd, before switch_root,
 with or without the volume; a guest that cannot read it prints
 `FATAL: launch binding failed: read HOSTDATA from a ConfigFS-TSM report failed`
 and powers off. The launch digest and the

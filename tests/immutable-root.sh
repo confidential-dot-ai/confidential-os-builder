@@ -114,6 +114,15 @@ if [ -e /sysroot/run/confai/operator-pubkey ]; then
     cp /sysroot/run/confai/operator-pubkey /switch-root-pubkey
 fi
 SHIM
+cat > "$fixture_root/usr/sbin/chmod" <<'SHIM'
+#!/bin/bash
+# A host can change the key disk once the initrd has copied the file. A test
+# that leaves /opkey-disk/pubkey.after gets it swapped in right after the copy.
+if [ "${2:-}" = /sysroot/run/confai/operator-pubkey ] && [ -e /opkey-disk/pubkey.after ]; then
+    mv /opkey-disk/pubkey.after /opkey-disk/pubkey
+fi
+exec /usr/bin/chmod "$@"
+SHIM
 cat > "$fixture_root/usr/sbin/sleep" <<'SHIM'
 #!/bin/bash
 # The fixture's sysrq-trigger is a plain file: end the power-off wait as a

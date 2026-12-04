@@ -276,6 +276,7 @@ class LaunchBindingTests(unittest.TestCase):
 
     PUBKEY = b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOperatorKeyBytesForTheTest operator\n"
     PUBKEY_SHA256 = hashlib.sha256(PUBKEY).digest()
+    OTHER_PUBKEY = b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKeySwappedInAfterStaging host\n"
     DISK = Path("/opkey-disk")
     SYSRQ = Path("/proc/sysrq-trigger")
     SWITCH_ROOT = Path("/switch-root-args")
@@ -290,10 +291,13 @@ class LaunchBindingTests(unittest.TestCase):
         shutil.rmtree(self.DISK, ignore_errors=True)
         clear_platform()
 
-    def attach_key(self):
+    def attach_key(self, after_staging=None):
+        """Attach the key disk; after_staging replaces its file once the initrd has copied it."""
         shutil.rmtree(self.DISK, ignore_errors=True)
         self.DISK.mkdir()
         (self.DISK / "pubkey").write_bytes(self.PUBKEY)
+        if after_staging is not None:
+            (self.DISK / "pubkey.after").write_bytes(after_staging)
 
     def boot(self):
         self.SYSRQ.write_text("")
@@ -340,6 +344,20 @@ class LaunchBindingTests(unittest.TestCase):
         self.attach_key()
         self.assert_boots(staged=self.PUBKEY)
         self.assertEqual(extends(), hashlib.sha384(self.PUBKEY).digest())
+
+    def test_tdx_extends_with_the_staged_bytes_when_the_disk_changes_after_staging(self):
+        launch_tdx()
+        extends = self.record_extends()
+        self.attach_key(after_staging=self.OTHER_PUBKEY)
+        self.assert_boots(staged=self.PUBKEY)
+        self.assertEqual((self.DISK / "pubkey").read_bytes(), self.OTHER_PUBKEY)
+        self.assertEqual(extends(), hashlib.sha384(self.PUBKEY).digest())
+
+    def test_snp_checks_hostdata_against_the_staged_bytes_when_the_disk_changes_after_staging(self):
+        launch_snp(self.PUBKEY_SHA256)
+        self.attach_key(after_staging=self.OTHER_PUBKEY)
+        self.assert_boots(staged=self.PUBKEY)
+        self.assertEqual((self.DISK / "pubkey").read_bytes(), self.OTHER_PUBKEY)
 
     def test_tdx_without_key_disk_boots_unbound_without_extending(self):
         launch_tdx()
