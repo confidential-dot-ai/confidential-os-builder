@@ -11,6 +11,11 @@ a warning.
 
 ## [Unreleased]
 
+### Fixed
+- `tdx-measure extract-platform` fails on a CCEL boot variable whose name
+  is not `BootOrder` or `Boot####` (upper-case hex), instead of using that
+  name as a file name under `boot-vars/`.
+
 ### Changed
 - GPU images start `ssh.service`, `containerd.service` and `docker.service`
   only after `nvidia-modules-latch.service` has set
