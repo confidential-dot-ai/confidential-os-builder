@@ -74,8 +74,8 @@ those three.
 requires `docker.service`, which requires the latch. Two helpers do run
 earlier and start nothing: `general-purpose-ssh-host-keys.service` makes the
 host keys the attest port vouches for, and
-`general-purpose-oci-workload-prepare.service` only sets Docker's data root
-when the launch bundle names a workload.
+`general-purpose-container-store.service` only mounts the store Docker and
+containerd keep their state in.
 
 ## Certificate and key
 

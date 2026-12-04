@@ -43,8 +43,10 @@ code, Docker layers, SSH configuration or installed packages. Guest root is
 trusted to administer those. See [the threat model](THREAT_MODEL.md).
 
 Without an encrypted scratch disk, all overlays share the initrd's 2 GiB RAM
-backing store. Use `/var/lib/user-data` for large model caches, Docker data and
-Python virtual environments. Ephemeral package installs do not survive reboot.
+backing store, and Docker and containerd state lives in RAM (see
+[Container state](#container-state)). Use `/var/lib/user-data` for large model
+caches and Python virtual environments. Ephemeral package installs do not
+survive reboot.
 Additional unsigned/DKMS kernel modules still cannot be installed or loaded.
 
 ## Build and publish
@@ -116,13 +118,16 @@ For KubeVirt, attach:
   serves the GPUs' metrics on 9400 beyond loopback; see
   [GPU metrics](GPU-CC-OPERATIONS.md#6-gpu-metrics-on-port-9400-general-purpose-gpu-only).
 - A separate ext4 PVC formatted once with filesystem label `user-data`, mounted
-  at `/var/lib/user-data`. Retain it when replacing the VM; never reformat it
-  during recovery. Docker/containerd require that mount before starting.
+  `nodev,nosuid` at `/var/lib/user-data` on first access. Retain it when
+  replacing the VM; never reformat it during recovery. It holds data only:
+  nothing in the image runs from it.
+- For container use, an encrypted scratch disk (serial `confai-scratch`) large
+  enough for the images and their writable layers.
 
 **The ext4 user-data volume is not encrypted by this profile.** The host can
-read or change it. Persistent container layers, models and configuration are
-outside the launch measurement and need separate confidentiality/integrity
-controls when required. Recovery does not attest disk contents.
+read or change it. Models and configuration kept there are outside the launch
+measurement and need separate confidentiality/integrity controls when
+required. Recovery does not attest disk contents.
 
 SSH listens on guest port 22; the operator supplies a Service or public port
 forward. There is no host-root handover or serial-root autologin. Host keys
@@ -130,6 +135,21 @@ regenerate with the ephemeral `/etc` overlay at every boot; fetch them with a
 quote from the attest port and verify them again after a restart or a
 replacement. Docker's bridge MTU defaults to 1420 for the tested KubeVirt
 network; lower it if the actual underlay requires that.
+
+## Container state
+
+Docker and containerd keep all their state (image content, unpacked layers,
+container writable layers) in `/var/lib/container-store`, never on the
+user-data disk. Before either starts, `general-purpose-container-store`
+mounts that store on the encrypted scratch disk, or as a RAM tmpfs of up to
+half the guest's memory without one; Docker and containerd do not start
+without it. The store starts empty every boot, so every boot pulls images
+again and Docker checks their digests, and nothing the host wrote to a disk
+while the guest was off runs in the guest.
+
+Containers and images do not survive a reboot. Pointing Docker or containerd
+at `/var/lib/user-data` lets the host change the code those containers run:
+do so only if the host is trusted with that.
 
 ## OCI workloads
 
@@ -146,15 +166,17 @@ a tag alone is refused. `command` (arguments after the image) and `env` are
 optional. sshd reads the line as a comment, and the file may hold no SSH key
 at all, in which case nobody can log in.
 
-At boot, `general-purpose-oci-workload-prepare` moves Docker's data root to
-`/var/lib/docker-scratch` (encrypted scratch, or the RAM tmpfs without a
-scratch disk) before Docker starts, and `general-purpose-oci-workload` then
-pulls the image by digest and runs it as the container `confos-workload`
-with `--network host --restart unless-stopped`, adding
+At boot, `general-purpose-oci-workload` pulls the image by digest and runs
+it as the container `confos-workload` with
+`--network host --restart unless-stopped`, adding
 `--device nvidia.com/gpu=all` on a GPU guest. A failed pull is retried every
-10 s. Each boot starts from empty Docker state and pulls again, so Docker
+10 s. Both Docker and containerd keep their state in the
+[container store](#container-state), which starts empty every boot, so Docker
 checks the digest on every boot and no image layer lives on the
-host-readable user-data disk.
+host-readable user-data disk. Before it pulls, the workload unit checks that
+the store is mounted and that both runtimes run from it; otherwise it fails
+and retries without pulling. Without a scratch disk the image and its
+writable layer must fit in RAM.
 
 **What the quote proves.** The initrd binds the exact bytes of `pubkey`, the
 workload line included, into RTMR[3] on TDX and checks them against HOSTDATA
@@ -173,6 +195,7 @@ After launch, from a root SSH session:
 
 ```bash
 container-runtime-check
+findmnt /var/lib/container-store
 findmnt /var/lib/user-data
 df -h /var/lib/user-data
 # GPU image only:
@@ -181,6 +204,8 @@ gpu-container-check
 run-nccl-smoke /var/lib/user-data/results/$(date -u +%Y%m%dT%H%M%SZ)
 ```
 
+`container-runtime-check` also fails unless Docker's state is in the mounted
+container store on an overlay storage driver.
 `general-purpose-gpu-check` compares B200/B300 PCI devices to initialized GPUs,
 requires CC ON and Ready, rejects devtools and requires NVLE for multi-GPU
 guests. `CONFOS_EXPECTED_GPUS=8 general-purpose-gpu-check` adds an explicit allocation
@@ -191,5 +216,7 @@ Also verify nonce-bound CPU/GPU attestation externally against this image's
 manifest: launch measurements, TCB status, GPU policy and operator-key binding.
 Test a digest-pinned GPU container through CDI, Docker bridge DNS/HTTPS, a
 package install and small Git/PyPI downloads. Reprovision with the retained
-data PVC and repeat. CI tests configuration and mocked GPU counts; it does not
+data PVC and repeat. Boot once with Docker and containerd state planted on the
+user-data disk and once without a scratch disk, and confirm `docker ps -a`
+and `docker images` start empty. CI tests configuration and mocked GPU counts; it does not
 replace 2-GPU and 8-GPU hardware acceptance runs.

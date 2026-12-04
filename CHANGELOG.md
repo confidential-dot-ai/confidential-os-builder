@@ -12,6 +12,18 @@ a warning.
 ## [Unreleased]
 
 ### Changed
+- General-purpose images keep all Docker and containerd state in
+  `/var/lib/container-store`, which `general-purpose-container-store.service`
+  mounts on the encrypted scratch disk, or as a RAM tmpfs of up to half the
+  guest's memory without one, before either runtime starts. The store starts
+  empty every boot, in every launch mode, so images are pulled again and
+  checked against their digests every boot. Docker and containerd no longer
+  use or require the user-data disk, which is now mounted `nodev,nosuid` and
+  holds data only; state kept there by earlier images is no longer used.
+  `general-purpose-oci-workload-prepare.service` is gone, and the OCI
+  workload refuses to pull unless both runtimes run from the store.
+  Relaunch guests built from earlier images. **Alters measurements** of
+  `general-purpose`, `general-purpose-snp` and `general-purpose-gpu`.
 - GPU images start `ssh.service`, `containerd.service` and `docker.service`
   only after `nvidia-modules-latch.service` has set
   `kernel.modules_disabled=1`, and power off if the latch command fails.
