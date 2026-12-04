@@ -77,10 +77,11 @@ different image is not acceptance of these bytes.
 | Operator-key SSH plus root public-key login, ephemeral host keys | Administrators can change SSH configuration after boot. Password and keyboard-interactive authentication start disabled; no serial autologin is added. Verify host keys after replacement. Attested operator-key binding identifies the launch bundle, not the current mutable SSH daemon policy. |
 
 All ephemeral overlays share a 2 GiB tmpfs unless an encrypted ephemeral
-scratch disk is supplied; the container store then takes its own tmpfs of up
-to half the guest's memory. Runtime installs do not survive a reboot. Persistent
-storage is an independent launch-stack responsibility, not a property of the
-image or a substitute for encrypted scratch.
+scratch disk is supplied. The container store lives on that disk or, without
+one, in its own tmpfs of up to half the guest's memory. Runtime installs do not
+survive a reboot. Persistent storage is an independent launch-stack
+responsibility, not a property of the image or a substitute for encrypted
+scratch.
 
 ## Protections not removed
 

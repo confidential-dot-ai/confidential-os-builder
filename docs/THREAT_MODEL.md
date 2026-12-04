@@ -139,9 +139,10 @@ When a verifier follows [VERIFYING.md](VERIFYING.md) and the checks pass:
   which deliberately allows runtime writes and trusts guest administrators and
   runtime software. Its persistent ext4 user-data volume is neither encrypted
   nor integrity-protected by this profile and is outside the launch measurement,
-  so nothing in the image runs from it: Docker and containerd state lives on
-  encrypted scratch and starts empty every boot. A guest administrator who
-  points a runtime at that volume lets the host choose the code it runs.
+  so nothing in the image runs from it: Docker and containerd state starts
+  empty every boot, on encrypted scratch or in RAM without a scratch disk.
+  A guest administrator who points a runtime at that volume lets the host
+  choose the code it runs.
   Unrestricted guest networking requires application authentication and
   transport encryption.
 - **Some `/etc` paths intentionally resolve to runtime state** —

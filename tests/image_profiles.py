@@ -3,6 +3,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -332,6 +333,19 @@ class ContainerStateTests(unittest.TestCase):
         self.assertIn("Options=nodev,nosuid", mount)
         preset = (COMMON_EXTRA / "usr/lib/systemd/system-preset/20-general-purpose.preset").read_text().splitlines()
         self.assertIn("enable var-lib-user\\x2ddata.automount", preset)
+
+    def test_docs_name_the_ram_store_and_only_digest_pin_the_workload(self):
+        # Without a scratch disk the store is a RAM tmpfs, and only the
+        # launch-bound workload is pinned by digest.
+        docs = [ROOT / "README.md", *(ROOT / "docs").glob("*.md"), *self.PROFILES.glob("*/README.md")]
+        state = re.compile(r"container[- ]store|container state|containerd state|docker state|container images", re.I)
+        for path in docs:
+            text = re.sub(r"\s+", " ", path.read_text())
+            for sentence in re.split(r"(?<=\.)\s", text):
+                with self.subTest(path=path.name, sentence=sentence):
+                    if state.search(sentence) and "scratch" in sentence:
+                        self.assertRegex(sentence, r"(?i)\bwithout (an? )?(encrypted )?scratch disk|\bwithout one\b")
+                    self.assertNotRegex(sentence, r"\bimages\b[^.]*\bby digest")
 
     @unittest.skipUnless(shutil.which("systemctl"), "needs systemctl")
     def test_preset_enables_the_user_data_automount(self):
