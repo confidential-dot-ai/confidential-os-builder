@@ -128,9 +128,12 @@ enum Commands {
         output: PathBuf,
     },
 
-    /// Compute the expected RTMR[3] from workload container image digests.
-    /// The guest-side createContainer hook extends RTMR[3] with the identical
-    /// encoding, so a relying party recomputes this and checks an allowlist.
+    /// Compute RTMR[3] = extend(0, SHA384("sha256:<hex>") per image digest).
+    ///
+    /// Nothing in this repository performs this extend in a guest. A matching
+    /// RTMR[3] identifies the workload only if the pinned guest image runs a
+    /// measured extender before the workload and no other guest code can
+    /// write RTMR[3].
     Rtmr3 {
         /// Workload image digest(s) in container creation order. Accepts
         /// `sha256:<hex>` or `<repo>@sha256:<hex>`; a bare tag is rejected.
@@ -190,8 +193,7 @@ fn main() -> Result<()> {
     }
 }
 
-/// Compute the expected RTMR[3] from a pod's workload image digests (verify
-/// side). Mirrors the guest createContainer hook's extend encoding.
+/// Print RTMR[3] for the given workload image digests; see [`Commands::Rtmr3`].
 fn cmd_rtmr3(digests: &[String], json: bool) -> Result<()> {
     let canonical: Vec<String> = digests
         .iter()
@@ -231,7 +233,7 @@ fn cmd_rtmr3(digests: &[String], json: bool) -> Result<()> {
 /// Measure a TDVF **direct kernel boot** (`-kernel`/`-append`), e.g. the guest
 /// launched by `kata-qemu-tdx`. Only MRTD, RTMR[1] and RTMR[2] are verifiable;
 /// RTMR[0] encodes ACPI/memory/vCPU config and is intentionally not checked,
-/// and RTMR[3] is left for a runtime workload measurement.
+/// and RTMR[3] is not computed and is reported as zero.
 fn cmd_measure_direct_kernel(
     kernel_path: Option<&Path>,
     cmdline_file: Option<&Path>,

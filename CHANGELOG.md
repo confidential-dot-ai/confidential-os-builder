@@ -42,6 +42,13 @@ a warning.
   **Alters measurements** of
   the `general-purpose-gpu` image and of any image using the `gpu` profile.
 
+### Removed
+- The `crates/rtmr3-hook` OCI hook crate. No image, workflow or release
+  built or shipped it. `tdx-measure rtmr3` stays as an encoding helper; its
+  help text no longer claims that a guest hook performs the extend.
+  `bin/lint` now fails on a crate under `crates/` that the root
+  `Cargo.toml` does not depend on.
+
 ## [0.9.0] — 2026-11-30
 
 **Changes measurements.** Images built from this release have new
