@@ -12,6 +12,20 @@ a warning.
 ## [Unreleased]
 
 ### Changed
+- The general-purpose images encrypt the persistent user-data disk with a key
+  the tenant supplies after each boot, and never mount it unencrypted. The
+  host attaches the disk blank, as a virtio disk with serial `user-data`; the
+  `user-data` filesystem label is no longer used, and an existing plaintext
+  disk reads as `foreign` and is not mounted. After verifying the quote and
+  SSH host keys, the tenant runs `confos-user-data init` once and
+  `confos-user-data unlock` after every boot, with the key on stdin. The disk
+  is LUKS2 aes-xts-plain64 without integrity protection. Until it is
+  unlocked, containerd, Docker and otelcol stay down without failing the
+  boot. An OCI workload also moves containerd's root to scratch, so it runs
+  with the disk locked or absent. otelcol now starts and stops with Docker.
+  See [Persistent user-data](docs/GENERAL-PURPOSE.md#persistent-user-data).
+  **Alters measurements** of the `general-purpose`, `general-purpose-snp`
+  and `general-purpose-gpu` images.
 - GPU images start `ssh.service`, `containerd.service` and `docker.service`
   only after `nvidia-modules-latch.service` has set
   `kernel.modules_disabled=1`, and power off if the latch command fails.

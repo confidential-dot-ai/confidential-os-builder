@@ -1,8 +1,13 @@
 [Unit]
 Description=ConfOS local OpenTelemetry metrics collector
+# Runs with Docker, which can start well after boot (general-purpose keeps it
+# down until the user-data disk is unlocked): Docker pulls this unit in and
+# stopping Docker stops it.
 After=docker.service network-online.target
-Wants=docker.service network-online.target
+BindsTo=docker.service
+Wants=network-online.target
 ConditionPathExists=/etc/confos/observability/otelcol.yaml
+ConditionPathExists=/run/docker.sock
 
 [Service]
 Type=simple
@@ -13,4 +18,4 @@ ExecStart=/usr/bin/docker run --rm --name confos-otelcol --network host --memory
 ExecStop=/usr/bin/docker stop -t 10 confos-otelcol
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=docker.service

@@ -43,8 +43,10 @@ code, Docker layers, SSH configuration or installed packages. Guest root is
 trusted to administer those. See [the threat model](THREAT_MODEL.md).
 
 Without an encrypted scratch disk, all overlays share the initrd's 2 GiB RAM
-backing store. Use `/var/lib/user-data` for large model caches, Docker data and
-Python virtual environments. Ephemeral package installs do not survive reboot.
+backing store. Use `/var/lib/user-data`, once unlocked, for large model caches,
+Docker data and Python virtual environments; see
+[Persistent user-data](#persistent-user-data). Ephemeral package installs do
+not survive reboot.
 Additional unsigned/DKMS kernel modules still cannot be installed or loaded.
 
 ## Build and publish
@@ -115,14 +117,13 @@ For KubeVirt, attach:
   On `general-purpose-gpu` it may carry `# confos-gpu-metrics/v1`, which
   serves the GPUs' metrics on 9400 beyond loopback; see
   [GPU metrics](GPU-CC-OPERATIONS.md#6-gpu-metrics-on-port-9400-general-purpose-gpu-only).
-- A separate ext4 PVC formatted once with filesystem label `user-data`, mounted
-  at `/var/lib/user-data`. Retain it when replacing the VM; never reformat it
-  during recovery. Docker/containerd require that mount before starting.
-
-**The ext4 user-data volume is not encrypted by this profile.** The host can
-read or change it. Persistent container layers, models and configuration are
-outside the launch measurement and need separate confidentiality/integrity
-controls when required. Recovery does not attest disk contents.
+- Optionally, a persistent user-data disk: a blank virtio disk with serial
+  `user-data` (the guest sees `/dev/disk/by-id/virtio-user-data`). Attach it
+  as zeros: no filesystem, no label, no partition table. The guest encrypts
+  it with a key from the tenant; see [Persistent user-data](#persistent-user-data).
+  Allow at least 1 GiB: LUKS2 takes the first 16 MiB. Keep the size a multiple
+  of 4 KiB. Retain the disk when replacing the VM and never reformat it during
+  recovery.
 
 SSH listens on guest port 22; the operator supplies a Service or public port
 forward. There is no host-root handover or serial-root autologin. Host keys
@@ -130,6 +131,73 @@ regenerate with the ephemeral `/etc` overlay at every boot; fetch them with a
 quote from the attest port and verify them again after a restart or a
 replacement. Docker's bridge MTU defaults to 1420 for the tested KubeVirt
 network; lower it if the actual underlay requires that.
+
+## Persistent user-data
+
+The user-data disk survives reboots and the host only ever sees its
+ciphertext. Neither TDX nor SNP gives the guest a sealing key the operator
+cannot reproduce, so the key comes from the tenant, over SSH, after each boot.
+Nothing about it is on the launch disk, which the host can read.
+
+Until it is unlocked, the disk stays closed and containerd, Docker and the
+metrics collector stay down, unless the guest runs an
+[OCI workload](#oci-workloads), which keeps Docker on scratch. SSH and the attest port do not wait for it, and
+the boot finishes without failed units.
+
+To set up and use the disk:
+
+1. Verify the guest as in
+   [SSH host keys of a general-purpose guest](VERIFYING.md#ssh-host-keys-of-a-general-purpose-guest):
+   check the quote against the manifest and the key binding against a
+   `pubkey` bundle that holds only your keys. Anyone whose key is in the
+   bundle can log in as root and read the unlocked disk.
+2. Write the attested host keys to a `known_hosts` file for this guest and use
+   it with `StrictHostKeyChecking=yes`.
+3. Once, format the disk with a new key. The key is the exact bytes on stdin,
+   32 to 4096 of them; keep the key file safe, as losing it loses the data:
+
+   ```bash
+   openssl rand 64 > user-data.key
+   ssh -o UserKnownHostsFile=guest.known_hosts -o StrictHostKeyChecking=yes root@"$GUEST" confos-user-data init < user-data.key
+   ```
+
+4. After every boot, unlock it:
+
+   ```bash
+   ssh -o UserKnownHostsFile=guest.known_hosts -o StrictHostKeyChecking=yes root@"$GUEST" confos-user-data unlock < user-data.key
+   ```
+
+Every boot makes new host keys, so verify the guest again (steps 1 and 2)
+before each unlock. If SSH reports a changed host key, stop and verify; never
+accept the new key on trust.
+
+`confos-user-data status` prints `absent`, `uninitialised`, `locked`,
+`unlocked`, `open` (mapped, not mounted) or `foreign` (neither blank nor
+LUKS2). `confos-user-data lock` stops the container runtime and closes the
+disk.
+
+The command keeps the key in guest RAM and out of process arguments and logs.
+The disk is LUKS2, aes-xts-plain64 with a 512-bit key and an Argon2id keyslot.
+`unlock` checks a copy of the header held in RAM and opens with that copy, so
+a host-written header with a null cipher or another cipher is refused. A
+wrong key fails without touching the disk: only `init` makes a filesystem, and
+`init` refuses a disk that is not blank unless given `--wipe`.
+
+The image never mounts an unencrypted user-data disk. A plaintext disk from an
+earlier image reads as `foreign`. Copy its data off with the earlier image
+before switching; `init --wipe` destroys it.
+
+Limits:
+
+- No integrity. XTS without dm-integrity lets the host corrupt sectors, which
+  then read as garbage, or roll back the disk, or single sectors, to older
+  ciphertext, without the guest noticing. The host also sees which sectors
+  are written and when.
+- No unattended restart. A rebooted guest waits for the tenant. Unlocking
+  without a person needs a tenant-run key service that verifies the guest
+  first; that is not part of this image.
+- Guest root sees the unlocked data, as with any runtime state (see
+  [the threat model](THREAT_MODEL.md)).
 
 ## OCI workloads
 
@@ -146,15 +214,17 @@ a tag alone is refused. `command` (arguments after the image) and `env` are
 optional. sshd reads the line as a comment, and the file may hold no SSH key
 at all, in which case nobody can log in.
 
-At boot, `general-purpose-oci-workload-prepare` moves Docker's data root to
-`/var/lib/docker-scratch` (encrypted scratch, or the RAM tmpfs without a
-scratch disk) before Docker starts, and `general-purpose-oci-workload` then
+Early in boot, `general-purpose-oci-workload-prepare` moves Docker's data
+root to `/var/lib/docker-scratch` and containerd's to
+`/var/lib/containerd-scratch` (encrypted scratch, or the RAM tmpfs without a
+scratch disk), so the runtime starts without the user-data disk, which may be
+absent or locked. `general-purpose-oci-workload` then
 pulls the image by digest and runs it as the container `confos-workload`
 with `--network host --restart unless-stopped`, adding
 `--device nvidia.com/gpu=all` on a GPU guest. A failed pull is retried every
 10 s. Each boot starts from empty Docker state and pulls again, so Docker
-checks the digest on every boot and no image layer lives on the
-host-readable user-data disk.
+checks the digest on every boot and no image layer lives on the user-data
+disk.
 
 **What the quote proves.** The initrd binds the exact bytes of `pubkey`, the
 workload line included, into RTMR[3] on TDX and checks them against HOSTDATA
@@ -169,9 +239,10 @@ other way (for example over attested SSH).
 
 ## Acceptance checks
 
-After launch, from a root SSH session:
+After launch and `confos-user-data unlock`, from a root SSH session:
 
 ```bash
+confos-user-data status
 container-runtime-check
 findmnt /var/lib/user-data
 df -h /var/lib/user-data
@@ -191,5 +262,6 @@ Also verify nonce-bound CPU/GPU attestation externally against this image's
 manifest: launch measurements, TCB status, GPU policy and operator-key binding.
 Test a digest-pinned GPU container through CDI, Docker bridge DNS/HTTPS, a
 package install and small Git/PyPI downloads. Reprovision with the retained
-data PVC and repeat. CI tests configuration and mocked GPU counts; it does not
+data disk, unlock it and repeat; check that a wrong key fails and leaves it
+`locked`. CI tests configuration and mocked GPU counts; it does not
 replace 2-GPU and 8-GPU hardware acceptance runs.

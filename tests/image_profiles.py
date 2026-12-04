@@ -158,9 +158,21 @@ printf '%s %s %s %s\\n' "$NCCL_NVLS_ENABLE" "$NCCL_CUMEM_HOST_ENABLE" "$NCCL_ENV
         network = (COMMON_EXTRA / "etc/systemd/network/70-container-veth.network").read_text()
         self.assertIn("Kind=veth bridge", network)
         self.assertIn("Unmanaged=yes", network)
-        for unit in ("docker.service.d/10-general-purpose-persistent-state.conf", "containerd.service.d/10-general-purpose-persistent-state.conf"):
-            self.assertIn("RequiresMountsFor=/var/lib/user-data", (COMMON_EXTRA / "etc/systemd/system" / unit).read_text())
-        self.assertIn("What=/dev/disk/by-label/user-data", (COMMON_EXTRA / "etc/systemd/system/var-lib-user\\x2ddata.mount").read_text())
+        # The runtime waits, skipped, for the tenant to unlock user-data; nothing
+        # at boot may try to mount it, and nothing mounts it by label.
+        for unit in ("docker.service", "containerd.service", "docker.socket"):
+            text = (COMMON_EXTRA / f"etc/systemd/system/{unit}.d/10-general-purpose-persistent-state.conf").read_text()
+            self.assertIn("ConditionPathIsMountPoint=|/var/lib/user-data", text)
+            self.assertIn("ConditionPathExists=|/run/general-purpose-oci-workload", text)
+        for profile in (COMMON, PROFILE):
+            for path in (profile / "mkosi.extra").rglob("*"):
+                if path.is_file() and not path.name.endswith(".md"):
+                    self.assertNotIn("RequiresMountsFor=/var/lib/user-data", path.read_text(errors="replace"), path)
+                    self.assertNotIn("by-label/user-data", path.read_text(errors="replace"), path)
+        self.assertFalse(list((COMMON_EXTRA / "etc/systemd/system").glob("var-lib-user*")))
+        tool = (COMMON_EXTRA / "usr/local/bin/confos-user-data").read_text()
+        self.assertIn("DEVICE=/dev/disk/by-id/virtio-user-data", tool)
+        self.assertIn("--cipher aes-xts-plain64 --key-size 512", tool)
         self.assertNotIn("nvidia", (COMMON_EXTRA / "etc/systemd/system/docker.service.d/10-general-purpose-persistent-state.conf").read_text())
         ssh = (COMMON_EXTRA / "etc/ssh/sshd_config.d/10-opkey.conf").read_text()
         self.assertIn("AuthorizedKeysFile /run/confai/operator-pubkey .ssh/authorized_keys", ssh)

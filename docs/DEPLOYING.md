@@ -150,13 +150,19 @@ overlays share a 2G RAM tmpfs. See [CONCEPTS.md](CONCEPTS.md).
 
 ### Persistent data
 
-Confidential OS Builder currently has **no persistent-disk convention**:
-everything under `/` is either measured and read-only (the verity root) or
-ephemeral (the state overlays). A workload that needs durable state must
-manage an additional disk itself. The host can read and modify that storage,
-so the workload must provide both encryption and integrity protection—for
-example, dm-crypt plus dm-integrity keyed with a secret released only after
-attestation. Treat host-visible plaintext storage as published.
+Everything under `/` is either measured and read-only (the verity root) or
+ephemeral (the state overlays). The general-purpose images have one
+persistent disk, `user-data`: the host attaches it blank, and the tenant
+supplies its key over attested SSH after each boot. It is encrypted but not
+integrity-protected, so the host can corrupt or roll it back undetected. See
+[Persistent user-data](GENERAL-PURPOSE.md#persistent-user-data).
+
+Other images have no persistent-disk convention. A workload that needs
+durable state must manage an additional disk itself. The host can read and
+modify that storage, so the workload must provide both encryption and
+integrity protection—for example, dm-crypt plus dm-integrity keyed with a
+secret released only after attestation. Treat host-visible plaintext storage
+as published.
 
 ## Operational policy
 

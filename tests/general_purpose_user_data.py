@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Boot systemd with the general-purpose user-data units and run
+confos-user-data against a real LUKS2 device.
+
+systemd runs as PID 1 in a container, with the shipped drop-ins, OCI-workload
+units and otelcol unit around stub container runtimes. The user-data disk is
+a loop device over a sparse file, named the way udev names the virtio disk.
+A seccomp rule takes AF_ALG away, as the image kernel has no userspace crypto
+API, so cryptsetup must work without it.
+
+Loop and device-mapper devices are global to the host: each case detaches
+what it made. The container is not privileged; it gets the loop and
+device-mapper devices and CAP_SYS_ADMIN for mount and dm ioctls.
+"""
+
+import json
+from pathlib import Path
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+PROFILES = ROOT / "mkosi/base/mkosi.profiles"
+EXTRA = PROFILES / "general-purpose/mkosi.extra"
+OTELCOL = PROFILES / "observability/mkosi.extra/etc/systemd/system/otelcol.service"
+IMAGE = "confos-user-data-test"
+# ubuntu:26.04, the release the images are built from.
+BASE = "ubuntu@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db"
+DOCKERFILE = f"""FROM {BASE}
+RUN apt-get update -qq \\
+ && apt-get install -y -qq --no-install-recommends systemd cryptsetup-bin e2fsprogs jq python3 util-linux >/dev/null \\
+ && rm -rf /var/lib/apt/lists/*
+"""
+DISK = "/dev/disk/by-id/virtio-user-data"
+RUNTIME = ("containerd.service", "docker.socket", "docker.service", "otelcol.service")
+WORKLOAD = 'ghcr.io/stefanprodan/podinfo@sha256:' + "a" * 64
+AF_ALG = 38
+EAFNOSUPPORT = 97
+
+
+def docker(*args, **kwargs):
+    return subprocess.run(["docker", *args], capture_output=True, **kwargs)
+
+
+def device_major(name):
+    for line in Path("/proc/devices").read_text().splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[1] == name:
+            return fields[0]
+    raise unittest.SkipTest(f"the kernel has no {name} driver")
+
+
+def strip_exec(text, command="/bin/sleep infinity"):
+    """The unit with its commands replaced by one stub command."""
+    lines = [line for line in text.splitlines() if not re.match(r"Exec(Start|StartPre|Stop)=", line)]
+    service = lines.index("[Service]")
+    lines.insert(service + 1, f"ExecStart={command}")
+    return "\n".join(lines) + "\n"
+
+
+class UserDataTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which("docker") or docker("info").returncode:
+            raise unittest.SkipTest("needs a running Docker daemon")
+        if not Path("/dev/loop-control").exists():
+            raise unittest.SkipTest("needs loop devices")
+        cls.majors = (device_major("loop"), device_major("device-mapper"))
+        build = docker("build", "-q", "-t", IMAGE, "-", input=DOCKERFILE.encode())
+        if build.returncode:
+            raise RuntimeError(build.stderr.decode())
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.seccomp = Path(cls.tmp.name) / "seccomp.json"
+        cls.seccomp.write_text(json.dumps({"defaultAction": "SCMP_ACT_ALLOW", "syscalls": [{
+            "names": ["socket"], "action": "SCMP_ACT_ERRNO", "errnoRet": EAFNOSUPPORT,
+            "args": [{"index": 0, "value": AF_ALG, "op": "SCMP_CMP_EQ"}]}]}))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.disk = self.dir / "disk"
+        self.disk.mkdir()
+        self.key = os.urandom(64)
+        self.loops = {}
+
+    def rootfs(self, workload):
+        root = self.dir / "rootfs"
+        if root.exists():
+            shutil.rmtree(root)
+        system = root / "etc/systemd/system"
+        system.mkdir(parents=True)
+
+        def enable(target, name):
+            wants = system / f"{target}.wants"
+            wants.mkdir(exist_ok=True)
+            (wants / name).symlink_to(f"../{name}")
+
+        (system / "containerd.service").write_text("[Service]\nExecStart=/bin/sleep infinity\n")
+        (system / "docker.socket").write_text("[Socket]\nListenStream=/run/docker.sock\n")
+        (system / "docker.service").write_text(
+            "[Unit]\nRequires=docker.socket\nAfter=docker.socket\n[Service]\nExecStart=/bin/sleep infinity\n")
+        for unit in ("containerd.service", "docker.service", "docker.socket"):
+            shutil.copytree(EXTRA / f"etc/systemd/system/{unit}.d", system / f"{unit}.d")
+        (system / "otelcol.service").write_text(strip_exec(OTELCOL.read_text()))
+        units = EXTRA / "usr/lib/systemd/system"
+        (system / "general-purpose-oci-workload-prepare.service").write_text(
+            (units / "general-purpose-oci-workload-prepare.service").read_text())
+        (system / "general-purpose-oci-workload.service").write_text(
+            strip_exec((units / "general-purpose-oci-workload.service").read_text(), "/bin/true"))
+        # Stands in for the initrd, which stages the launch-bound bundle.
+        (system / "stage-pubkey.service").write_text(
+            "[Unit]\nDefaultDependencies=no\nConditionPathExists=/pubkey\n"
+            "Before=general-purpose-oci-workload-prepare.service\n"
+            "[Service]\nType=oneshot\nExecStart=/bin/sh -c 'mkdir -p /run/confai && cp /pubkey /run/confai/operator-pubkey'\n")
+        # As the presets enable them.
+        for target, name in (("multi-user.target", "containerd.service"), ("multi-user.target", "docker.service"),
+                             ("sockets.target", "docker.socket"), ("docker.service", "otelcol.service"),
+                             ("multi-user.target", "general-purpose-oci-workload-prepare.service"),
+                             ("docker.service", "general-purpose-oci-workload-prepare.service"),
+                             ("multi-user.target", "general-purpose-oci-workload.service"),
+                             ("sysinit.target", "stage-pubkey.service")):
+            enable(target, name)
+        (system / "default.target").symlink_to("/usr/lib/systemd/system/multi-user.target")
+        for masked in ("systemd-modules-load.service", "systemd-udevd.service", "systemd-udev-trigger.service",
+                       "systemd-sysctl.service", "systemd-remount-fs.service", "console-getty.service"):
+            (system / masked).symlink_to("/dev/null")
+        for path in ("usr/local/bin/confos-user-data", "usr/lib/confai/general-purpose-oci-workload",
+                     "etc/docker/daemon.json", "etc/containerd/config.toml"):
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(EXTRA / path, root / path)
+        (root / "etc/confos/observability").mkdir(parents=True)
+        (root / "etc/confos/observability/otelcol.yaml").write_text("")
+        (root / "var/lib/user-data").mkdir(parents=True)
+        if workload:
+            (root / "pubkey").write_text("# confos-oci-workload/v1 " + json.dumps({"image": WORKLOAD}) + "\n")
+        return root
+
+    def boot(self, workload=False, disk=True):
+        """Start a container, attach the disk as a loop device and wait for the boot to finish."""
+        loop, dm = self.majors
+        container = docker(
+            "create", "--cap-add", "SYS_ADMIN", "--security-opt", f"seccomp={self.seccomp}",
+            "--security-opt", "apparmor=unconfined", "--cgroupns=host", "-v", "/sys/fs/cgroup:/sys/fs/cgroup:rw",
+            "--tmpfs", "/run", "--tmpfs", "/run/lock", "--tmpfs", "/tmp",
+            "--device", "/dev/loop-control", "--device", "/dev/mapper/control",
+            "--device-cgroup-rule", f"b {loop}:* rwm", "--device-cgroup-rule", f"b {dm}:* rwm",
+            "-v", f"{self.disk}:/disk", IMAGE, "/lib/systemd/systemd").stdout.decode().strip()
+        self.assertTrue(container)
+        self.addCleanup(self.poweroff, container)
+        self.assertEqual(0, docker("cp", f"{self.rootfs(workload)}/.", f"{container}:/").returncode)
+        self.assertEqual(0, docker("start", container).returncode)
+        self.container = container
+        if disk:
+            if not (self.disk / "user-data.raw").exists():
+                self.sh("truncate -s 256M /disk/user-data.raw")
+            # The container's /dev holds no node for a loop device the host
+            # has not used yet.
+            loop_device = self.sh(
+                "device=$(losetup -f | cut -d' ' -f1) && { test -b $device || mknod $device b 7 ${device#/dev/loop}; } "
+                "&& losetup --show $device /disk/user-data.raw").stdout.strip()
+            self.loops[container] = loop_device
+            self.sh(f"mkdir -p /dev/disk/by-id && ln -sf {loop_device} {DISK}")
+        result = self.sh("until test -S /run/systemd/private; do sleep 0.2; done; systemctl is-system-running --wait",
+                         check=False, timeout=120)
+        self.assertEqual("running", result.stdout.strip(), result.stderr + self.sh(
+            "systemctl --failed --no-legend", check=False).stdout + docker("logs", container).stderr.decode()[-2000:])
+        return container
+
+    def poweroff(self, container=None):
+        """Remove the container, first detaching the host-global devices it made."""
+        container = container or self.container
+        loop_device = self.loops.pop(container, None)
+        if loop_device:
+            self.sh(f"umount /var/lib/user-data; cryptsetup close user-data; losetup -d {loop_device}",
+                    check=False, container=container)
+        docker("rm", "-f", container)
+
+    def sh(self, script, check=True, stdin=b"", timeout=300, container=None):
+        result = docker("exec", "-i", container or self.container, "bash", "-c", script,
+                        input=stdin, timeout=timeout)
+        result.stdout, result.stderr = result.stdout.decode(), result.stderr.decode()
+        if check:
+            self.assertEqual(0, result.returncode, f"{script}: {result.stderr}")
+        return result
+
+    def tool(self, *args, key=None):
+        return self.sh("confos-user-data " + " ".join(args), check=False, stdin=key if key is not None else b"")
+
+    def succeeds(self, result):
+        self.assertEqual(0, result.returncode, result.stderr)
+
+    def status(self):
+        return self.sh("confos-user-data status").stdout.strip()
+
+    def active(self, units):
+        result = self.sh("systemctl is-active " + " ".join(units), check=False)
+        return dict(zip(units, result.stdout.split()))
+
+    def assert_runtime(self, state):
+        self.assertEqual({unit: state for unit in RUNTIME}, self.active(RUNTIME))
+        self.assertEqual("", self.sh("systemctl --failed --no-legend").stdout.strip())
+
+    def test_locked_boot_init_unlock_lock_and_reboot(self):
+        self.boot()
+        self.assert_runtime("inactive")
+        self.assertNotEqual(0, self.sh("test -e /run/docker.sock", check=False).returncode)
+        no_af_alg = self.sh("python3 -c 'import socket; socket.socket(38, socket.SOCK_SEQPACKET)'", check=False)
+        self.assertIn("Address family not supported", no_af_alg.stderr)
+        self.assertEqual("uninitialised", self.status())
+
+        self.assertNotEqual(0, self.tool("unlock", key=self.key).returncode)
+        short = self.tool("init", key=b"x" * 31)
+        self.assertNotEqual(0, short.returncode)
+        self.assertIn("32 to 4096 bytes", short.stderr)
+        self.assertNotEqual(0, self.tool("init", key=b"").returncode)
+        self.assertEqual("uninitialised", self.status())
+
+        result = self.tool("init", key=self.key)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("unlocked", self.status())
+        self.assertEqual("/dev/mapper/user-data", self.sh("findmnt -n -o SOURCE /var/lib/user-data").stdout.strip())
+        self.assert_runtime("active")
+        self.assertEqual("running", self.sh("systemctl is-system-running").stdout.strip())
+        self.assertEqual("", self.sh("ls /run | grep confos-user-data || true").stdout.strip(), "the key must not outlive the command")
+        dump = json.loads(self.sh(f"cryptsetup luksDump --dump-json-metadata {DISK}").stdout)
+        self.assertEqual("aes-xts-plain64", dump["segments"]["0"]["encryption"])
+        self.assertEqual(64, dump["keyslots"]["0"]["key_size"])
+        self.assertEqual("argon2id", dump["keyslots"]["0"]["kdf"]["type"])
+        self.sh("echo kept > /var/lib/user-data/file")
+        self.assertNotEqual(0, self.tool("init", "--wipe", key=self.key).returncode)
+
+        self.succeeds(self.tool("lock"))
+        self.assertEqual("locked", self.status())
+        self.assert_runtime("inactive")
+        refused = self.tool("init", key=self.key)
+        self.assertNotEqual(0, refused.returncode)
+        self.assertIn("--wipe", refused.stderr)
+
+        wrong = self.tool("unlock", key=os.urandom(64))
+        self.assertNotEqual(0, wrong.returncode)
+        self.assertIn("wrong key", wrong.stderr)
+        self.assertEqual("locked", self.status())
+        self.assert_runtime("inactive")
+        self.assertNotEqual(0, self.tool("unlock", key=self.key + b"\n").returncode)
+
+        self.succeeds(self.tool("unlock", key=self.key))
+        self.assertEqual("kept\n", self.sh("cat /var/lib/user-data/file").stdout)
+        self.assert_runtime("active")
+        self.succeeds(self.tool("lock"))
+        self.poweroff()
+
+        # A fresh boot over the same disk: nothing survives but the disk.
+        self.boot()
+        self.assert_runtime("inactive")
+        self.assertEqual("locked", self.status())
+        self.succeeds(self.tool("unlock", key=self.key))
+        self.assertEqual("kept\n", self.sh("cat /var/lib/user-data/file").stdout)
+        self.assert_runtime("active")
+
+    def test_never_mounts_what_it_did_not_format(self):
+        self.boot()
+        cases = {
+            "plaintext ext4": (f"mkfs.ext4 -q -L user-data {DISK}", "never mounts it unencrypted"),
+            "LUKS1": (f"cryptsetup luksFormat -q --type luks1 --pbkdf-force-iterations 1000 --key-file /tmp/key {DISK}",
+                      "never mounts it unencrypted"),
+            # Opened with the right key, this would map the disk as plaintext.
+            "null cipher": (f"cryptsetup luksFormat -q --type luks2 --cipher cipher_null-ecb --key-size 0 "
+                            f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {DISK}",
+                            "refusing a LUKS2 header"),
+            "aes-cbc": (f"cryptsetup luksFormat -q --type luks2 --cipher aes-cbc-essiv:sha256 --key-size 256 "
+                        f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {DISK}",
+                        "refusing a LUKS2 header"),
+        }
+        for name, (make, refusal) in cases.items():
+            with self.subTest(name):
+                self.sh(f"wipefs -qa {DISK}; dd if=/dev/zero of={DISK} bs=1M count=17 status=none; "
+                        f"head -c 64 /dev/urandom > /tmp/key; {make}; cp /tmp/key /tmp/disk-key")
+                result = self.sh("confos-user-data unlock < /tmp/disk-key", check=False)
+                self.assertNotEqual(0, result.returncode)
+                self.assertIn(refusal, result.stderr)
+                self.assertNotEqual(0, self.sh("test -b /dev/mapper/user-data", check=False).returncode)
+                self.assertNotEqual(0, self.sh("mountpoint -q /var/lib/user-data", check=False).returncode)
+                self.assertNotEqual(0, self.sh("confos-user-data init < /tmp/disk-key", check=False).returncode)
+                self.assert_runtime("inactive")
+        self.assertEqual(0, self.sh("confos-user-data init --wipe < /tmp/disk-key", check=False).returncode)
+        self.assertEqual("unlocked", self.status())
+
+    def test_workload_runs_with_user_data_absent_or_locked(self):
+        for disk in (False, True):
+            with self.subTest(disk=disk):
+                self.boot(workload=True, disk=disk)
+                if disk:
+                    self.succeeds(self.tool("init", key=self.key))
+                    self.succeeds(self.tool("lock"))
+                    self.poweroff()
+                    self.boot(workload=True)
+                    self.assertEqual("locked", self.status())
+                else:
+                    self.assertEqual("absent", self.status())
+                self.assert_runtime("active")
+                self.assertEqual("active", self.active(["general-purpose-oci-workload.service"])["general-purpose-oci-workload.service"])
+                daemon = json.loads(self.sh("cat /etc/docker/daemon.json").stdout)
+                self.assertEqual("/var/lib/docker-scratch", daemon["data-root"])
+                self.assertIn('root = "/var/lib/containerd-scratch"', self.sh("cat /etc/containerd/config.toml").stdout)
+                self.assertNotEqual(0, self.sh("mountpoint -q /var/lib/user-data", check=False).returncode)
+                self.poweroff()
+
+
+if __name__ == "__main__":
+    unittest.main()

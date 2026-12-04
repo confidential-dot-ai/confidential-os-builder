@@ -30,6 +30,11 @@ class RunnerTests(unittest.TestCase):
         self.daemon = self.dir / "etc/docker/daemon.json"
         self.daemon.parent.mkdir(parents=True)
         self.daemon.write_text('{"data-root": "/var/lib/user-data/docker", "mtu": 1420}\n')
+        self.containerd = self.dir / "etc/containerd/config.toml"
+        self.containerd.parent.mkdir(parents=True)
+        self.containerd.write_text((EXTRA / "etc/containerd/config.toml").read_text())
+        self.marker = self.dir / "run/general-purpose-oci-workload"
+        self.marker.parent.mkdir()
         self.calls = self.dir / "calls"
         self.docker = self.dir / "docker"
         self.docker.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {self.calls}\n[ "$1" != pull ] || [ ! -e {self.dir}/pull-fails ]\n')
@@ -43,6 +48,7 @@ class RunnerTests(unittest.TestCase):
     def run_step(self, step):
         return subprocess.run(
             [sys.executable, "-I", str(RUNNER), step, "--pubkey", str(self.pubkey), "--daemon-json", str(self.daemon),
+             "--containerd-toml", str(self.containerd), "--marker", str(self.marker),
              "--docker", str(self.docker), "--gpu-cdi-spec", str(self.gpu)],
             capture_output=True, text=True)
 
@@ -58,12 +64,26 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.run_step("start").returncode, 0)
         self.assertEqual(self.docker_calls(), [])
         self.assertIn("/var/lib/user-data/docker", self.daemon.read_text())
+        self.assertIn("/var/lib/user-data/containerd", self.containerd.read_text())
+        self.assertFalse(self.marker.exists())
 
-    def test_prepare_moves_only_the_data_root(self):
+    def test_prepare_moves_only_the_runtime_roots_and_marks_them_moved(self):
         self.bundle({"image": IMAGE})
-        self.assertEqual(self.run_step("prepare").returncode, 0, self.run_step("prepare").stderr)
+        shipped = self.containerd.read_text()
+        for _ in range(2):
+            result = self.run_step("prepare")
+            self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(self.daemon.read_text()), {"data-root": "/var/lib/docker-scratch", "mtu": 1420})
+        self.assertEqual(self.containerd.read_text(), shipped.replace(
+            'root = "/var/lib/user-data/containerd"', 'root = "/var/lib/containerd-scratch"'))
+        self.assertTrue(self.marker.exists())
         self.assertEqual(self.docker_calls(), [])
+
+    def test_prepare_fails_without_a_single_containerd_root(self):
+        self.bundle({"image": IMAGE})
+        self.containerd.write_text('version = 2\nstate = "/run/containerd"\n')
+        self.assertNotEqual(self.run_step("prepare").returncode, 0)
+        self.assertFalse(self.marker.exists())
 
     def test_start_pulls_by_digest_and_runs_on_the_host_network(self):
         self.bundle({"image": IMAGE, "command": ["serve", "--port", "8080"], "env": {"B": "2", "A": "x y"}})
@@ -119,10 +139,12 @@ class UnitTests(unittest.TestCase):
     def test_units_are_ordered_around_docker_and_enabled(self):
         prepare = (UNITS / "general-purpose-oci-workload-prepare.service").read_text()
         start = (UNITS / "general-purpose-oci-workload.service").read_text()
-        self.assertIn("Before=docker.service", prepare)
+        # docker.socket, containerd and docker check the marker it writes.
+        self.assertIn("DefaultDependencies=no", prepare)
+        self.assertIn("Before=sockets.target docker.socket containerd.service docker.service", prepare)
         self.assertIn("After=general-purpose-oci-workload-prepare.service docker.service", start)
-        for unit in (prepare, start):
-            self.assertIn("ConditionPathExists=/run/confai/operator-pubkey", unit)
+        self.assertIn("ConditionPathExists=/run/confai/operator-pubkey", prepare)
+        self.assertIn("ConditionPathExists=/run/general-purpose-oci-workload", start)
         preset = PRESET.read_text().splitlines()
         self.assertIn("enable general-purpose-oci-workload-prepare.service", preset)
         self.assertIn("enable general-purpose-oci-workload.service", preset)
