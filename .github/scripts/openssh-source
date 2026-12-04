@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Pins a Debian OpenSSH source package for the ssh profile.
+#
+# Usage: .github/scripts/openssh-source [VERSION]
+#
+# VERSION defaults to the one in Debian unstable. The script checks the .dsc
+# signature against the Debian tag2upload key, the upstream tarball signature
+# against the OpenSSH release key, and that Debian's orig tarball holds the
+# upstream files unchanged. Only then does it rewrite openssh.version.
+
+set -euo pipefail
+
+readonly DEBIAN_FINGERPRINT=374D8CE4DB96E9CBD4C0972A606D084E4683C079
+readonly UPSTREAM_FINGERPRINT=7168B983815A5EEF59A4ADFD2A3F414E736060BA
+readonly POOL=https://deb.debian.org/debian/pool/main/o/openssh
+readonly UPSTREAM=https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+pins="$root/mkosi/base/mkosi.profiles/ssh/openssh.version"
+
+die() {
+    echo "openssh-source: $*" >&2
+    exit 1
+}
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -m 700 "$work/gnupg"
+
+keyring() { # <key file> <fingerprint>
+    local fingerprints
+    fingerprints=$(gpg --homedir "$work/gnupg" --batch --with-colons --show-keys "$root/.github/keys/$1" |
+        awk -F: '$1 == "pub" { want = 1; next } want && $1 == "fpr" { print $10; want = 0 }')
+    [ "$fingerprints" = "$2" ] || die "$1 must hold exactly the key $2"
+    gpg --homedir "$work/gnupg" --batch --yes --dearmor --output "$work/$1.gpg" "$root/.github/keys/$1"
+}
+keyring debian-tag2upload.asc "$DEBIAN_FINGERPRINT"
+keyring openssh-release.asc "$UPSTREAM_FINGERPRINT"
+
+version=${1:-$(curl -fsSL "https://api.ftp-master.debian.org/madison?package=openssh&s=unstable&a=source&text=on" |
+    awk -F'|' '{ gsub(/ /, "", $2); print $2 }')}
+[[ "$version" =~ ^1:[0-9.]+p[0-9]+-[0-9.]+$ ]] || die "not a Debian OpenSSH version: '$version'"
+upstream=${version#1:}
+upstream=${upstream%-*}
+
+dsc="openssh_${version#1:}.dsc"
+curl -fsSL --output "$work/$dsc" "$POOL/$dsc"
+gpgv --homedir "$work/gnupg" --keyring "$work/debian-tag2upload.asc.gpg" --output "$work/signed.dsc" "$work/$dsc" ||
+    die "$dsc is not signed by the Debian tag2upload key"
+mkdir "$work/files"
+awk '/^Checksums-Sha256:/ { list = 1; next } /^[^ ]/ { list = 0 } list && NF == 3 { print $1, $3 }' "$work/signed.dsc" |
+    while read -r sha256 file; do
+        curl -fsSL --output "$work/files/$file" "$POOL/$file"
+        echo "$sha256  $work/files/$file" | sha256sum --check --quiet || die "$file does not match $dsc"
+    done
+
+tarball="openssh-$upstream.tar.gz"
+curl -fsSL --output "$work/$tarball" "$UPSTREAM/$tarball"
+curl -fsSL --output "$work/$tarball.asc" "$UPSTREAM/$tarball.asc"
+gpgv --homedir "$work/gnupg" --keyring "$work/openssh-release.asc.gpg" "$work/$tarball.asc" "$work/$tarball" ||
+    die "$tarball is not signed by the OpenSSH release key"
+mkdir "$work/upstream" "$work/debian"
+tar -xf "$work/$tarball" -C "$work/upstream"
+tar -xf "$work/files/openssh_$upstream.orig.tar."* -C "$work/debian"
+diff -r "$work/upstream" "$work/debian" >&2 || die "Debian's orig tarball differs from $tarball"
+
+dsc_sha1=$(sha1sum "$work/$dsc" | cut -d' ' -f1)
+snapshot=$(curl -fsSL "https://snapshot.debian.org/mr/file/$dsc_sha1/info" |
+    jq -er '[.result[] | select(.archive_name == "debian") | .first_seen] | min')
+
+cat > "$pins" <<EOF
+# The Debian OpenSSH source package this profile builds and installs.
+# .github/scripts/openssh-source writes this file after checking signatures;
+# the .dsc pins every other source file by SHA-256.
+OPENSSH_DEBIAN_VERSION=$version
+OPENSSH_DSC_SHA256=$(sha256sum "$work/$dsc" | cut -d' ' -f1)
+OPENSSH_SNAPSHOT=$snapshot
+OPENSSH_VERSION=$version~confos1
+EOF

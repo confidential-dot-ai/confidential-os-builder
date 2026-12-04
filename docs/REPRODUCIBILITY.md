@@ -73,6 +73,36 @@ Two guards keep this fail-closed: `bin/lint` asserts the config shape
 fetch from a live ubuntu.com mirror — config presence alone has failed
 open before.
 
+### OpenSSH
+
+The `ssh` profile does not install Ubuntu's OpenSSH. It builds the Debian
+source package named in `mkosi/base/mkosi.profiles/ssh/openssh.version`
+inside the image build:
+
+- `mkosi.sync` fetches each file from `deb.debian.org`, and from
+  `snapshot.debian.org` when the pool no longer serves it. It checks the
+  pinned SHA-256 of the `.dsc` and the SHA-256 the `.dsc` lists for the
+  other files; `dpkg-source` checks them again.
+- `mkosi.build.chroot` builds the binaries without network, with build
+  dependencies from the pinned Ubuntu snapshot and a fixed build path.
+  `VolatilePackages=` installs them.
+- `mkosi.postinst.chroot` fails the build unless `openssh-client`,
+  `openssh-common`, `openssh-server` and `openssh-sftp-server` are all at the
+  pinned version, and removes the host keys the package made.
+
+Snapshot bumps do not update OpenSSH. The `pin watch` workflow runs
+`.github/scripts/openssh-source` weekly. When Debian unstable has a newer
+upload, the script checks the `.dsc` signature against the tag2upload key
+and the upstream tarball signature against the OpenSSH release key. It also
+checks that Debian's orig tarball matches upstream. Then it opens a bump
+PR. Both keys are in `.github/keys/`. Debian's `debian/` packaging is not
+compared to anything, and the bump PR diff only shows the new pin: review
+Debian's changes as `.github/keys/README.md` describes.
+`BuildPackages=` in the profile's `mkosi.conf` mirrors Debian's
+`Build-Depends`; re-check it against `debian/control` on every bump.
+A maintainer-signed upload fails the script and needs the manual check in
+`.github/keys/README.md`.
+
 ### Host toolchain pinning
 
 The build host's own toolchain shapes measured bytes too (#36): `ovmf`
