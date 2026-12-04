@@ -15,7 +15,7 @@ Supply a full reviewed builder commit; there is no default. A run on the default
 branch accepts only commits in that branch's history, because its caches and
 OIDC identity are the ones publishing builds trust. To diagnose another commit,
 such as a pull request head or the source of a branch-built image, dispatch the
-workflow from a branch that contains it.
+workflow from a branch that contains it. Dispatches from tags are refused.
 
 A `gate` job checks the inputs before anything else runs. The `build` job runs
 the selected source with read-only package access. The `publish` job runs only
@@ -47,9 +47,10 @@ published CDI image before the publication is accepted.
 To retry publication without rebuilding a kernel, supply `artifact_run_id`
 (`diagnostic_artifact_run_id` through `Test`) for attempt 1 of a retained build
 in this repository. On the default branch, that build must come from a
-default-branch dispatch of this repository. The workflow verifies its original
-source receipt, reference manifest and disk, UKI and IGVM hashes before using
-the current publisher. It records build and publisher revisions separately and
+default-branch dispatch of this repository whose workflow revision is in the
+default branch's history and already carries the source gate. The workflow
+verifies its original source receipt, reference manifest and disk, UKI and IGVM
+hashes before using the current publisher. It records build and publisher revisions separately and
 creates new unique tags; guest measurements and production aliases remain
 unchanged.
 

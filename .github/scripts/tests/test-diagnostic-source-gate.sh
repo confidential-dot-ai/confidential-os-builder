@@ -26,6 +26,14 @@ git_in checkout -q -b topic
 git_in commit -q --allow-empty -m topic
 topic=$(git_in rev-parse HEAD)
 git_in checkout -q main
+mkdir -p "$repo/.github/scripts"
+grep -v 'dispatch from a branch' "$GATE" >"$repo/.github/scripts/diagnostic-source-gate"
+git_in add .github
+git_in commit -q -m tag-permissive
+permissive=$(git_in rev-parse HEAD)
+cp "$GATE" "$repo/.github/scripts/diagnostic-source-gate"
+git_in commit -q -am gated
+gated=$(git_in rev-parse HEAD)
 git_in commit -q --allow-empty -m head
 head=$(git_in rev-parse HEAD)
 readonly unknown=0123456789abcdef0123456789abcdef01234567
@@ -40,9 +48,9 @@ GH
 chmod +x "$test_dir/bin/gh"
 
 origin_run() {
-  local branch=$1 event=$2 repository=$3
-  printf '{"head_branch":"%s","event":"%s","head_repository":{"full_name":"%s"}}\n' \
-    "$branch" "$event" "$repository" >"$test_dir/origin.json"
+  local branch=$1 event=$2 repository=$3 revision=${4-$gated}
+  printf '{"head_branch":"%s","head_sha":"%s","event":"%s","head_repository":{"full_name":"%s"}}\n' \
+    "$branch" "$revision" "$event" "$repository" >"$test_dir/origin.json"
 }
 
 case_number=0
@@ -91,6 +99,8 @@ expect_pass refs/heads/topic "$unknown" ''
 expect_refusal 'full 40-character commit' refs/heads/topic "${topic:0:12}" ''
 expect_refusal 'artifact_run_id must be' refs/heads/topic "$topic" 12x
 DEFAULT='' expect_refusal 'default branch is unknown' refs/heads/topic "$topic" ''
+expect_refusal 'dispatch from a branch' refs/tags/main "$topic" ''
+expect_refusal 'dispatch from a branch' refs/tags/topic "$topic" ''
 
 origin_run main workflow_dispatch owner/repo
 expect_pass refs/heads/main "$base" 42
@@ -102,5 +112,18 @@ origin_run main pull_request owner/repo
 expect_refusal 'not a main workflow_dispatch run of owner/repo' refs/heads/main "$base" 42
 origin_run main workflow_dispatch fork/repo
 expect_refusal 'not a main workflow_dispatch run of owner/repo' refs/heads/main "$base" 42
+# A tag named main reports head_branch main; its revision must still be gated main history.
+origin_run main workflow_dispatch owner/repo "$head"
+expect_pass refs/heads/main "$base" 42
+origin_run main workflow_dispatch owner/repo "$topic"
+expect_refusal 'not a gated revision' refs/heads/main "$base" 42
+origin_run main workflow_dispatch owner/repo "$unknown"
+expect_refusal 'not a gated revision' refs/heads/main "$base" 42
+origin_run main workflow_dispatch owner/repo "$base"
+expect_refusal 'not a gated revision' refs/heads/main "$base" 42
+origin_run main workflow_dispatch owner/repo "$permissive"
+expect_refusal 'not a gated revision' refs/heads/main "$base" 42
+origin_run main workflow_dispatch owner/repo ''
+expect_refusal 'not a gated revision' refs/heads/main "$base" 42
 
 echo "diagnostic source gate tests passed"
