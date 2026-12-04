@@ -16,7 +16,7 @@ on:
             source_revision:
                 description: Full reviewed builder commit for the diagnostic image
                 type: string
-                default: '8730ac5a119a8f28bf3bf837a60f87b63ead1e1f'
+                default: ''
             publish_diagnostic_candidate:
                 description: Publish only unique diagnostic candidate tags
                 type: boolean
@@ -62,6 +62,7 @@ jobs:
                   python3 tests/general_purpose_attest.py
                   python3 tests/general_purpose_oci_workload.py
                   python3 tests/ci_images.py
+                  python3 tests/diagnostic_workflow.py
                   python3 tests/gpu_module_cache.py
                   python3 tests/host_deps.py
                   python3 tests/verify_apt_cache.py
