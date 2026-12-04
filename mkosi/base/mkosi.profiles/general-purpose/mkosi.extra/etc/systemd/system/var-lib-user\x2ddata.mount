@@ -7,4 +7,4 @@ BindsTo=dev-disk-by\x2dlabel-user\x2ddata.device
 What=/dev/disk/by-label/user-data
 Where=/var/lib/user-data
 Type=ext4
-Options=defaults
+Options=nodev,nosuid

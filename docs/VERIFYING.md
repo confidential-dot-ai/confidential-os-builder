@@ -297,7 +297,11 @@ to the same digest.
 
 The endpoint refuses every other field, `report_data` included. Nobody
 outside the guest chooses what one of its quotes covers, so a quote over a
-host key can only have come from the guest that holds the key. In these
+host key can only have come from the guest that holds the key. This also
+relies on the measured image running no code the host supplies: container
+state starts empty every boot, on encrypted scratch or in RAM without a
+scratch disk, and never comes from the user-data disk (see
+[Container state](GENERAL-PURPOSE.md#container-state)). In these
 images `attestation-api` listens on `127.0.0.1:8401`, where software inside
 the guest uses it as before.
 

@@ -4,7 +4,9 @@ This profile provides local CPU and VM metrics without selecting a customer
 telemetry destination. `prometheus-node-exporter` listens on
 `127.0.0.1:9100`. The stock OpenTelemetry Collector Contrib image is pinned
 by digest and, when Docker is available, scrapes the local exporters and
-serves an aggregated Prometheus endpoint on `127.0.0.1:8889`.
+serves an aggregated Prometheus endpoint on `127.0.0.1:8889`. Docker's state
+starts empty every boot on general-purpose images, so the collector pulls
+its image from Docker Hub on every boot and retries every 5 s until it can.
 
 No remote-write URL, OTLP destination, certificate, API key, or customer label
 is included. A later image or provisioning update can add an outbound exporter
@@ -17,7 +19,8 @@ Docker's local log driver rotates three 10 MB files. These limits bound
 telemetry overhead, so sustained overload can drop metrics rather than
 consume the workload's memory. They do not cap the native GPU exporter.
 
-Filesystem metrics include writable OS overlays and the user-data disk.
+Filesystem metrics include writable OS overlays, the container store and
+the user-data disk.
 Virtual filesystems and individual Docker container mounts are excluded.
 All endpoints are unauthenticated and must remain on loopback unless a
 protected access path is explicitly configured. The one exception is

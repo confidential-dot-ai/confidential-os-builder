@@ -1,18 +1,29 @@
 #!/bin/bash
 set -euo pipefail
 
+store=/var/lib/container-store
 test -x /usr/bin/runc
 test -S /run/containerd/containerd.sock
 test -S /run/docker.sock
-findmnt -n /var/lib/user-data >/dev/null
+findmnt -n --mountpoint "$store" >/dev/null
 # Docker's capability report can overstate CPU-quota support on minimal kernels.
 test -r /sys/fs/cgroup/system.slice/cpu.max
 test -r /sys/fs/cgroup/system.slice/memory.max
 test -r /sys/fs/cgroup/system.slice/pids.max
-capabilities=$(docker info --format '{{json .}}' | jq -r \
-    '[.MemoryLimit, .SwapLimit, .CpuCfsQuota, .PidsLimit] | map(tostring) | join(" ")')
-if [[ "$capabilities" != 'true true true true' ]]; then
+read -r root driver capabilities < <(docker info --format '{{json .}}' | jq -r \
+    '[.DockerRootDir, .Driver, ([.MemoryLimit, .SwapLimit, .CpuCfsQuota, .PidsLimit] | map(tostring) | join(","))] | join(" ")')
+if [[ "$capabilities" != 'true,true,true,true' ]]; then
     printf 'Docker resource enforcement unavailable (memory swap cpu pids): %s\n' "$capabilities" >&2
     exit 1
 fi
-printf 'container runtime and user-data mount ready\n'
+if [[ "$root" != "$store/docker" ]]; then
+    printf 'Docker state is in %s, not %s/docker\n' "$root" "$store" >&2
+    exit 1
+fi
+# overlay2 is the graph driver, overlayfs the containerd snapshotter; vfs
+# would mean the store cannot back an overlay.
+if [[ "$driver" != overlay2 && "$driver" != overlayfs ]]; then
+    printf 'Docker storage driver is %s, not overlay2 or overlayfs\n' "$driver" >&2
+    exit 1
+fi
+printf 'container runtime ready, state in %s\n' "$store"

@@ -1,5 +1,5 @@
 {
-  "data-root": "/var/lib/user-data/docker",
+  "data-root": "/var/lib/container-store/docker",
   "mtu": 1420,
   "default-network-opts": {
     "bridge": {
