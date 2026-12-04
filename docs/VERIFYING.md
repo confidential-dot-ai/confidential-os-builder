@@ -255,15 +255,18 @@ powers the guest off when it cannot:
 | Platform | Field | Guest staged a `pubkey` file | Guest staged no file |
 |---|---|---|---|
 | SEV-SNP | `HOST_DATA` | `SHA-256(pubkey)` | 32 zero bytes |
-| TDX | `RTMR[3]` after the initrd's one extend | `SHA-384(48 zero bytes ‖ SHA-384(pubkey))` | 48 zero bytes |
+| TDX | `RTMR[3]` after the initrd | `SHA-384(48 zero bytes ‖ SHA-384(pubkey))` | 48 zero bytes |
 
 `RTMR[3]` starts at 48 zero bytes, and extending it with 48 bytes `d` sets it
-to `SHA-384(RTMR[3] ‖ d)`. The initrd extends it once, with
-`d = SHA-384(pubkey)`, before anything else does. To compute the expected
-value for a `pubkey` file:
+to `SHA-384(RTMR[3] ‖ d)`. When the initrd stages a `pubkey` file it extends
+the register once, with `d = SHA-384(pubkey)`, before anything else does;
+without a file it does not extend it. To compute the expected value for a
+`pubkey` file:
 
 ```sh
-{ head -c 48 /dev/zero; sha384sum < pubkey | cut -d' ' -f1 | xxd -r -p; } | sha384sum
+python3 -c 'import hashlib, sys
+key = open(sys.argv[1], "rb").read()
+print(hashlib.sha384(bytes(48) + hashlib.sha384(key).digest()).hexdigest())' pubkey
 ```
 
 No image this repository builds extends `RTMR[3]` after the initrd, so the
