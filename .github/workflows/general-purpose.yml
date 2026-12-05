@@ -175,6 +175,9 @@ jobs:
           grep -qx 'CONFIG_BRIDGE=y' "$CONFIG"
           grep -qx 'CONFIG_BRIDGE_NETFILTER=y' "$CONFIG"
           grep -qx 'CONFIG_NETFILTER_XT_NAT=y' "$CONFIG"
+          for symbol in NFT_FIB_INET NFT_REJECT_INET IP_NF_TARGET_REJECT NETFILTER_XT_MATCH_STATISTIC; do
+            grep -qx "CONFIG_${symbol}=y" "$CONFIG"
+          done
           grep -qx 'CONFIG_IO_URING=y' "$CONFIG"
           grep -qx 'CONFIG_MSEAL_SYSTEM_MAPPINGS=y' "$CONFIG"
           for symbol in CHECKPOINT_RESTORE KCMP USERFAULTFD FUSE_FS TUN; do
