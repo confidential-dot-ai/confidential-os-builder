@@ -17,6 +17,12 @@ a warning.
   name as a file name under `boot-vars/`.
 
 ### Changed
+- Base and initrd apt snapshots advance from `20261126T000000Z` to
+  `20261206T000000Z`, picking up `ca-certificates` 20261130ubuntu0.26.04.1
+  (USN-9225-1), `python3-jwt` 2.10.1-4ubuntu1.5 (CVE-2026-103001),
+  `binutils` 2.46-3ubuntu2.1 and `libnghttp2-14` 1.68.0-2ubuntu0.3
+  (USN-8495-2). Host build deps follow the base pin. **Alters
+  measurements** of every image.
 - GPU images start `ssh.service`, `containerd.service` and `docker.service`
   only after `nvidia-modules-latch.service` has set
   `kernel.modules_disabled=1`, and power off if the latch command fails.
