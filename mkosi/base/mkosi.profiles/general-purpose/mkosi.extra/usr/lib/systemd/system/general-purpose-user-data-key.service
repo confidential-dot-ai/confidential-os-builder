@@ -1,0 +1,26 @@
+[Unit]
+Description=Fetch the user-data key from the tenant's key-release service
+Documentation=https://github.com/confidential-dot-ai/confidential-os-builder/blob/main/docs/USER-DATA-KEY-RELEASE.md
+# Does nothing unless the launch-bound pubkey file has a
+# confos-user-data-key/v1 line, and needs attestation-api for its quotes.
+ConditionPathExists=/run/confai/operator-pubkey
+ConditionPathExists=/usr/local/bin/attestation-api
+# No Before= on the container runtime: confos-user-data starts it with a
+# blocking systemctl start, which would then wait for this unit.
+After=attestation-api.service network-online.target general-purpose-oci-workload-prepare.service
+Wants=attestation-api.service network-online.target
+
+[Service]
+# Retries by itself while the service is down, so the boot does not wait.
+Type=exec
+ExecStart=/usr/lib/confai/general-purpose-user-data-key
+Restart=on-failure
+RestartSec=30
+# SIGTERM to the fetcher only, which lets a running confos-user-data finish.
+KillMode=mixed
+# No mount namespace (ProtectSystem=, PrivateTmp= and the like): the disk it
+# mounts must be visible to the rest of the guest.
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

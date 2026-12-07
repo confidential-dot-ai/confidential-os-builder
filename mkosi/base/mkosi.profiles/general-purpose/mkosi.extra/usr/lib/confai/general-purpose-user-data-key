@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""Fetch the user-data disk key from the tenant's key-release service at boot.
+
+The launch-bound `pubkey` file (staged at /run/confai/operator-pubkey and
+measured into TDX RTMR[3] or SNP HOST_DATA) may hold one line
+
+    # confos-user-data-key/v1 {"url":"https://...","key":"<name>","releaseKeys":["<base64>"],"init":true}
+
+With it, this asks attestation-api for a quote over a fresh RSA-3072 public
+key, sends both to the url, checks that a release key from the line signed the
+answer, unwraps the disk key and pipes it into `confos-user-data unlock`, or
+`init` for a blank disk when the line says "init":true. It retries with
+backoff until the disk is unlocked, by this or by a tenant over SSH.
+Without the line it does nothing. docs/USER-DATA-KEY-RELEASE.md is the
+normative description of the line and the exchange.
+"""
+
+import argparse
+import base64
+import binascii
+import contextlib
+import hashlib
+import http.client
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+
+MARKER = "# confos-user-data-key/v1 "
+# A line that names this format in any spelling counts, so a malformed one
+# is refused rather than ignored.
+MARKER_LIKE = re.compile(r"#\s*confos-user-data-key/v1(?![0-9A-Za-z])")
+REPORT_LABEL = b"confos/user-data-key/v1"
+SIGNATURE_LABEL = b"confos-user-data-key-release/v1\0"
+REQUEST_VERSION = "confos-user-data-key-request/v1"
+RELEASE_VERSION = "confos-user-data-key-release/v1"
+KEY_NAME = re.compile(r"[A-Za-z0-9._-]{1,128}")
+# RFC 3986 characters that no JSON encoder escapes: "&" is left out because
+# Go escapes it by default, and the line has one byte-exact form.
+URL_CHARS = re.compile(r"[A-Za-z0-9._~:/\[\]@!$'()*+,;=%-]+")
+MAX_URL_BYTES = 512
+MAX_RELEASE_KEYS = 4
+ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+RSA_BITS = 3072
+MIN_DISK_KEY_BYTES = 32
+MAX_DISK_KEY_BYTES = 256
+MAX_ANSWER_BYTES = 64 * 1024
+MAX_EVIDENCE_BYTES = 2 * 1024 * 1024
+MAX_REASON_BYTES = 256
+
+
+class Invalid(Exception):
+    """The launch line is refused; nothing is fetched."""
+
+
+class Unavailable(Exception):
+    """This attempt failed; a later one may not."""
+
+
+def log(message):
+    print(f"general-purpose-user-data-key: {message}", file=sys.stderr, flush=True)
+
+
+def lp(field: bytes) -> bytes:
+    return struct.pack(">I", len(field)) + field
+
+
+def parse_document(document: str) -> dict:
+    """The line's settings, if the document is in its one canonical form."""
+    try:
+        spec = json.loads(document)
+    except ValueError as err:
+        raise Invalid(f"the line is not JSON: {err}") from None
+    if not isinstance(spec, dict):
+        raise Invalid("the line is not a JSON object")
+    unknown = sorted(set(spec) - {"url", "key", "releaseKeys", "init"})
+    if unknown:
+        raise Invalid(f"unknown field {unknown[0]}")
+    url, name, release_keys = spec.get("url"), spec.get("key"), spec.get("releaseKeys")
+    if not isinstance(url, str) or len(url.encode()) > MAX_URL_BYTES or not URL_CHARS.fullmatch(url):
+        raise Invalid(f"url must be at most {MAX_URL_BYTES} bytes of URL characters other than &")
+    parts = urllib.parse.urlsplit(url)
+    try:
+        parts.port
+    except ValueError:
+        raise Invalid("url has an invalid port") from None
+    if parts.scheme != "https" or not parts.hostname or "@" in parts.netloc or "?" in url or "#" in url:
+        raise Invalid("url must be https with a host and no user info, query or fragment")
+    if not isinstance(name, str) or not KEY_NAME.fullmatch(name) or name in (".", ".."):
+        raise Invalid("key must be 1 to 128 of A-Z a-z 0-9 . _ - and not . or ..")
+    if (not isinstance(release_keys, list) or not 1 <= len(release_keys) <= MAX_RELEASE_KEYS
+            or len(set(map(str, release_keys))) != len(release_keys)):
+        raise Invalid(f"releaseKeys must list 1 to {MAX_RELEASE_KEYS} distinct keys")
+    raw_keys = []
+    for encoded in release_keys:
+        try:
+            raw = base64.b64decode(encoded, validate=True) if isinstance(encoded, str) else b""
+        except binascii.Error:
+            raw = b""
+        if len(raw) != 32 or base64.b64encode(raw).decode() != encoded:
+            raise Invalid("each release key must be the standard base64 of a 32-byte Ed25519 key")
+        raw_keys.append(raw)
+    init = spec.get("init", False)
+    if "init" in spec and init is not True:
+        raise Invalid("init is true when present")
+    canonical = {"url": url, "key": name, "releaseKeys": release_keys}
+    if init:
+        canonical["init"] = True
+    if json.dumps(canonical, separators=(",", ":")) != document:
+        raise Invalid("the line is not compact JSON with url, key, releaseKeys and init in that order")
+    return {"url": url, "key": name, "release_keys": raw_keys, "init": init}
+
+
+def launch_line(text: str) -> dict | None:
+    """The settings of the pubkey file's key-release line, or None without one."""
+    found = [line for line in text.split("\n") if MARKER_LIKE.match(line)]
+    if not found:
+        return None
+    if len(found) > 1:
+        raise Invalid("the pubkey file has more than one confos-user-data-key/v1 line")
+    if not found[0].startswith(MARKER):
+        raise Invalid(f"the line must start with {MARKER!r}")
+    return parse_document(found[0][len(MARKER):])
+
+
+def report_data(name: str, public_key: bytes) -> bytes:
+    """The 48 bytes the quote commits to: this key name and public key."""
+    return hashlib.sha384(lp(REPORT_LABEL) + lp(name.encode()) + lp(public_key)).digest()
+
+
+def signed_message(name: str, public_key: bytes, wrapped: bytes) -> bytes:
+    return SIGNATURE_LABEL + lp(name.encode()) + lp(public_key) + lp(wrapped)
+
+
+def openssl(*args, check=True) -> bytes:
+    result = subprocess.run(["openssl", *args], stdin=subprocess.DEVNULL, capture_output=True)
+    if check and result.returncode:
+        first = (result.stderr.decode(errors="replace").strip().splitlines() or [""])[0]
+        raise Unavailable(f"openssl {args[0]} failed: {first[:200]}")
+    return result.stdout
+
+
+def verify(release_keys: list[bytes], message: bytes, signature: bytes, workdir: str) -> bool:
+    """Whether any of the release keys signed the message."""
+    paths = {name: os.path.join(workdir, name) for name in ("message", "signature", "release-key")}
+    with open(paths["message"], "wb") as f:
+        f.write(message)
+    with open(paths["signature"], "wb") as f:
+        f.write(signature)
+    for key in release_keys:
+        with open(paths["release-key"], "wb") as f:
+            f.write(ED25519_SPKI_PREFIX + key)
+        result = subprocess.run(
+            ["openssl", "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", paths["release-key"],
+             "-rawin", "-in", paths["message"], "-sigfile", paths["signature"]],
+            stdin=subprocess.DEVNULL, capture_output=True)
+        if result.returncode == 0:
+            return True
+    return False
+
+
+def post(connection, path: str, body: bytes, limit: int, deadline: float) -> tuple[int, bytes]:
+    """POST a JSON body; the status and at most limit+1 bytes of the answer.
+    The socket timeout bounds each read; the deadline bounds the exchange."""
+    expired = threading.Event()
+
+    def expire():
+        expired.set()
+        sock = connection.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    timer = threading.Timer(deadline, expire)
+    timer.daemon = True
+    timer.start()
+    try:
+        connection.request("POST", path, body, {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        return response.status, response.read(limit + 1)
+    except (OSError, http.client.HTTPException) as err:
+        if expired.is_set():
+            raise Unavailable(f"no answer from {connection.host} within {deadline:g} s") from None
+        raise Unavailable(f"{connection.host}: {type(err).__name__}: {err}") from None
+    finally:
+        timer.cancel()
+        connection.close()
+
+
+def quote(args, digest: bytes):
+    """attestation-api's answer for this report data, as it gave it."""
+    backend = urllib.parse.urlsplit(args.attestation_api)
+    connection = http.client.HTTPConnection(backend.hostname, backend.port, timeout=args.quote_timeout)
+    body = json.dumps({"report_data": base64.b64encode(digest).decode()}).encode()
+    status, answer = post(connection, backend.path, body, MAX_EVIDENCE_BYTES, args.quote_timeout)
+    if status != 200 or len(answer) > MAX_EVIDENCE_BYTES:
+        raise Unavailable(f"attestation-api answered {status} with {len(answer)} bytes")
+    try:
+        evidence = json.loads(answer)
+    except ValueError:
+        evidence = None
+    if not isinstance(evidence, dict):
+        raise Unavailable("attestation-api did not answer a JSON object")
+    return evidence
+
+
+def printable(reason: str) -> str:
+    cut = reason.encode()[:MAX_REASON_BYTES].decode(errors="ignore")
+    return "".join(c if c.isprintable() else "?" for c in cut)
+
+
+def release(args, line: dict, workdir: str) -> bytearray:
+    """One exchange with the key-release service: the unwrapped disk key."""
+    private_key = os.path.join(workdir, "ephemeral.pem")
+    openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", f"rsa_keygen_bits:{RSA_BITS}", "-out", private_key)
+    public_key = openssl("pkey", "-in", private_key, "-pubout", "-outform", "DER")
+    evidence = quote(args, report_data(line["key"], public_key))
+    body = json.dumps({
+        "version": REQUEST_VERSION,
+        "key": line["key"],
+        "publicKey": base64.b64encode(public_key).decode(),
+        "attestation": evidence,
+    }, separators=(",", ":")).encode()
+    url = urllib.parse.urlsplit(line["url"])
+    # The system CA store, and http.client rather than urllib: no proxy
+    # variables and no redirects.
+    connection = http.client.HTTPSConnection(url.hostname, url.port, timeout=args.timeout,
+                                             context=ssl.create_default_context())
+    status, answer = post(connection, url.path or "/", body, MAX_ANSWER_BYTES, args.timeout)
+    if len(answer) > MAX_ANSWER_BYTES:
+        raise Unavailable(f"the key-release service answered more than {MAX_ANSWER_BYTES} bytes")
+    try:
+        document = json.loads(answer)
+    except ValueError:
+        document = None
+    if status == 403:
+        reason = document.get("error") if isinstance(document, dict) else None
+        raise Unavailable(f"the key-release service refused: {printable(reason) if isinstance(reason, str) else '(no reason)'}")
+    if status != 200:
+        raise Unavailable(f"the key-release service answered {status}")
+    if not isinstance(document, dict) or document.get("version") != RELEASE_VERSION:
+        raise Unavailable(f"the key-release service did not answer {RELEASE_VERSION}")
+    try:
+        wrapped = base64.b64decode(document.get("wrappedKey"), validate=True)
+        signature = base64.b64decode(document.get("signature"), validate=True)
+    except (TypeError, binascii.Error):
+        raise Unavailable("wrappedKey and signature must be base64") from None
+    if len(wrapped) != RSA_BITS // 8 or len(signature) != 64:
+        raise Unavailable("wrappedKey or signature has the wrong length")
+    # Check the signature before acting on anything else in the answer.
+    if not verify(line["release_keys"], signed_message(line["key"], public_key, wrapped), signature, workdir):
+        raise Unavailable("the answer is not signed by a release key of the launch line")
+    wrapped_path = os.path.join(workdir, "wrapped")
+    with open(wrapped_path, "wb") as f:
+        f.write(wrapped)
+    key = bytearray(openssl("pkeyutl", "-decrypt", "-inkey", private_key, "-in", wrapped_path,
+                            "-pkeyopt", "rsa_padding_mode:oaep", "-pkeyopt", "rsa_oaep_md:sha256",
+                            "-pkeyopt", "rsa_mgf1_md:sha256"))
+    if not MIN_DISK_KEY_BYTES <= len(key) <= MAX_DISK_KEY_BYTES:
+        raise Unavailable(f"the disk key must be {MIN_DISK_KEY_BYTES} to {MAX_DISK_KEY_BYTES} bytes, got {len(key)}")
+    return key
+
+
+class Stop:
+    """Exit on SIGTERM, but never while confos-user-data runs: killing init
+    mid-format would leave a disk that neither unlock nor init accepts. The
+    unit's KillMode=mixed sends SIGTERM to this process only."""
+
+    pending = False
+    busy = False
+
+    @classmethod
+    def handle(cls, *_):
+        cls.pending = True
+        if not cls.busy:
+            sys.exit(0)
+
+    @classmethod
+    @contextlib.contextmanager
+    def deferred(cls):
+        cls.busy = True
+        try:
+            yield
+        finally:
+            cls.busy = False
+        if cls.pending:
+            sys.exit(0)
+
+
+def disk_state(args) -> str:
+    result = subprocess.run([args.confos_user_data, "status"], stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True)
+    if result.returncode:
+        return f"unknown ({result.stderr.strip()})"
+    return result.stdout.strip()
+
+
+def attempt(args, line: dict, command: str) -> bool:
+    """Fetch the key and pipe it to confos-user-data; whether that succeeded."""
+    workdir = tempfile.mkdtemp(prefix="user-data-key.", dir=args.run_dir)
+    key = bytearray()
+    try:
+        key = release(args, line, workdir)
+        # confos-user-data takes its own lock: a manual unlock running now
+        # makes this one fail, and the next round sees the disk unlocked.
+        with Stop.deferred():
+            result = subprocess.run([args.confos_user_data, command], input=bytes(key), capture_output=True)
+        if result.returncode:
+            log(f"confos-user-data {command}: {result.stderr.decode(errors='replace').strip()}")
+            return False
+        log(f"confos-user-data {command} succeeded with the released key")
+        return True
+    except Unavailable as err:
+        log(str(err))
+    except Exception as err:  # Any other failure is retried, never a failed unit.
+        log(f"attempt failed: {type(err).__name__}: {err}")
+    finally:
+        key[:] = bytes(len(key))
+        shutil.rmtree(workdir, ignore_errors=True)
+    return False
+
+
+def run(args) -> int:
+    try:
+        with open(args.pubkey, encoding="utf-8") as f:
+            line = launch_line(f.read())
+    except FileNotFoundError:
+        return 0
+    except (Invalid, UnicodeDecodeError) as err:
+        log(f"refusing the launch line, nothing fetched: {err}")
+        return 0
+    if line is None:
+        return 0
+    delay = args.initial_backoff
+    while True:
+        state = disk_state(args)
+        if state == "unlocked":
+            log("user-data is unlocked")
+            return 0
+        if state == "locked":
+            command = "unlock"
+        elif state == "uninitialised" and line["init"]:
+            command = "init"
+        elif state == "open":
+            # Mapped but not mounted, as in the middle of a manual unlock.
+            command = None
+        else:
+            log(f"user-data is {state}; nothing to fetch a key for")
+            return 0
+        if command and attempt(args, line, command):
+            delay = args.initial_backoff
+            continue
+        log(f"retrying in {delay:g} s")
+        time.sleep(delay)
+        delay = min(delay * 2, args.max_backoff)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--pubkey", default="/run/confai/operator-pubkey")
+    parser.add_argument("--attestation-api", default="http://127.0.0.1:8401/attest")
+    parser.add_argument("--confos-user-data", default="/usr/local/bin/confos-user-data")
+    parser.add_argument("--run-dir", default="/run", help="where each attempt's 0700 directory goes")
+    parser.add_argument("--timeout", type=float, default=30, help="seconds for each exchange with the service")
+    parser.add_argument("--quote-timeout", type=float, default=120, help="seconds one quote may take")
+    parser.add_argument("--initial-backoff", type=float, default=5)
+    parser.add_argument("--max-backoff", type=float, default=300)
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+    signal.signal(signal.SIGTERM, Stop.handle)
+    return run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
