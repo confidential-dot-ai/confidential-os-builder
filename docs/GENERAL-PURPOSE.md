@@ -217,9 +217,10 @@ at all, in which case nobody can log in.
 
 Early in boot, `general-purpose-oci-workload-prepare` moves Docker's data
 root to `/var/lib/docker-scratch` and containerd's to
-`/var/lib/containerd-scratch` (encrypted scratch, or the RAM tmpfs without a
-scratch disk), so the runtime starts without the user-data disk, which may be
-absent or locked. `general-purpose-oci-workload` then
+`/var/lib/containerd-scratch`, both on the encrypted scratch disk (a 2 GiB
+RAM tmpfs without one) rather than the overlay `/var`, where containerd's
+snapshotter cannot work. The runtime then starts without the user-data disk,
+which may be absent or locked. `general-purpose-oci-workload` then
 pulls the image by digest and runs it as the container `confos-workload`
 with `--network host --restart unless-stopped`, adding
 `--device nvidia.com/gpu=all` on a GPU guest. A failed pull is retried every

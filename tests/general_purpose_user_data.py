@@ -348,6 +348,9 @@ class UserDataTests(unittest.TestCase):
                 daemon = json.loads(self.sh("cat /etc/docker/daemon.json").stdout)
                 self.assertEqual("/var/lib/docker-scratch", daemon["data-root"])
                 self.assertIn('root = "/var/lib/containerd-scratch"', self.sh("cat /etc/containerd/config.toml").stdout)
+                # Not on overlay /var, where containerd's snapshotter cannot work.
+                for root in ("/var/lib/docker-scratch", "/var/lib/containerd-scratch"):
+                    self.assertEqual("tmpfs", self.sh(f"findmnt -n -o FSTYPE {root}").stdout.strip())
                 self.assertNotEqual(0, self.sh("mountpoint -q /var/lib/user-data", check=False).returncode)
                 self.poweroff()
 
