@@ -218,6 +218,21 @@ class KeyReleaseBootTests(base.UserDataTests):
         self.wait(lambda: self.fetcher() == "inactive", "the fetcher to exit")
         self.assert_running()
 
+    def test_key_unlock_beside_a_workload(self):
+        self.boot()
+        self.succeeds(self.tool("init", key=self.key))
+        self.succeeds(self.tool("lock"))
+        self.poweroff()
+
+        self.line = "# confos-user-data-key/v1 " + self.document(init=False)
+        self.boot(workload=True)
+        self.wait(lambda: self.status() == "unlocked", "the fetcher to unlock the disk")
+        self.assert_runtime("active")
+        self.assertEqual("/dev/mapper/user-data", self.sh("findmnt -n -o SOURCE /var/lib/user-data").stdout.strip())
+        self.assertIn('"data-root": "/var/lib/docker-scratch"', self.sh("cat /etc/docker/daemon.json").stdout)
+        self.wait(lambda: self.fetcher() == "inactive", "the fetcher to exit")
+        self.assert_running()
+
     def test_key_no_init_without_the_flag_and_no_line_no_fetch(self):
         for line in (None, "# confos-user-data-key/v1 " + self.document(init=False),
                      "# confos-user-data-key/v1 " + self.document(init=True).replace('"init":true', '"init":false')):
