@@ -16,8 +16,10 @@ Type=exec
 ExecStart=/usr/lib/confai/general-purpose-user-data-key
 Restart=on-failure
 RestartSec=30
-# SIGTERM to the fetcher only, which lets a running confos-user-data finish.
+# SIGTERM to the fetcher only, which lets a running confos-user-data finish,
+# and no SIGKILL after a stop timeout, which would interrupt init mid-format.
 KillMode=mixed
+TimeoutStopSec=infinity
 # No mount namespace (ProtectSystem=, PrivateTmp= and the like): the disk it
 # mounts must be visible to the rest of the guest.
 NoNewPrivileges=yes

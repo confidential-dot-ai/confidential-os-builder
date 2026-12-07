@@ -17,8 +17,8 @@ normative description of the line and the exchange.
 
 import argparse
 import base64
-import binascii
 import contextlib
+import glob
 import hashlib
 import http.client
 import json
@@ -57,6 +57,8 @@ MAX_DISK_KEY_BYTES = 256
 MAX_ANSWER_BYTES = 64 * 1024
 MAX_EVIDENCE_BYTES = 2 * 1024 * 1024
 MAX_REASON_BYTES = 256
+# Rounds the fetcher waits for an absent disk or a failing status.
+MAX_WAITS = 5
 
 
 class Invalid(Exception):
@@ -79,23 +81,27 @@ def parse_document(document: str) -> dict:
     """The line's settings, if the document is in its one canonical form."""
     try:
         spec = json.loads(document)
-    except ValueError as err:
-        raise Invalid(f"the line is not JSON: {err}") from None
+    except (ValueError, RecursionError) as err:
+        raise Invalid(f"the line is not JSON: {type(err).__name__}") from None
     if not isinstance(spec, dict):
         raise Invalid("the line is not a JSON object")
     unknown = sorted(set(spec) - {"url", "key", "releaseKeys", "init"})
     if unknown:
-        raise Invalid(f"unknown field {unknown[0]}")
+        raise Invalid(f"unknown field {printable(unknown[0])}")
     url, name, release_keys = spec.get("url"), spec.get("key"), spec.get("releaseKeys")
-    if not isinstance(url, str) or len(url.encode()) > MAX_URL_BYTES or not URL_CHARS.fullmatch(url):
+    # URL_CHARS is ASCII, so its length in characters is its length in bytes.
+    if not isinstance(url, str) or not URL_CHARS.fullmatch(url) or len(url) > MAX_URL_BYTES:
         raise Invalid(f"url must be at most {MAX_URL_BYTES} bytes of URL characters other than &")
-    parts = urllib.parse.urlsplit(url)
     try:
-        parts.port
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
     except ValueError:
-        raise Invalid("url has an invalid port") from None
-    if parts.scheme != "https" or not parts.hostname or "@" in parts.netloc or "?" in url or "#" in url:
+        raise Invalid("url has an invalid host or port") from None
+    if (not url.startswith("https://") or not parts.hostname or "@" in parts.netloc
+            or "?" in url or "#" in url):
         raise Invalid("url must be https with a host and no user info, query or fragment")
+    if port == 0 or parts.netloc.endswith(":"):
+        raise Invalid("url has an empty or zero port")
     if not isinstance(name, str) or not KEY_NAME.fullmatch(name) or name in (".", ".."):
         raise Invalid("key must be 1 to 128 of A-Z a-z 0-9 . _ - and not . or ..")
     if (not isinstance(release_keys, list) or not 1 <= len(release_keys) <= MAX_RELEASE_KEYS
@@ -105,7 +111,7 @@ def parse_document(document: str) -> dict:
     for encoded in release_keys:
         try:
             raw = base64.b64decode(encoded, validate=True) if isinstance(encoded, str) else b""
-        except binascii.Error:
+        except ValueError:  # binascii.Error, or a non-ASCII string
             raw = b""
         if len(raw) != 32 or base64.b64encode(raw).decode() != encoded:
             raise Invalid("each release key must be the standard base64 of a 32-byte Ed25519 key")
@@ -173,23 +179,33 @@ def post(connection, path: str, body: bytes, limit: int, deadline: float) -> tup
     """POST a JSON body; the status and at most limit+1 bytes of the answer.
     The socket timeout bounds each read; the deadline bounds the exchange."""
     expired = threading.Event()
+    # Our own reference: http.client drops connection.sock once a response
+    # without keep-alive starts, while that response still reads from it.
+    sockets = []
 
     def expire():
         expired.set()
-        sock = connection.sock
-        if sock is not None:
-            try:
+        for sock in sockets:
+            with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
 
     timer = threading.Timer(deadline, expire)
     timer.daemon = True
     timer.start()
     try:
+        connection.connect()
+        sockets.append(connection.sock)
+        # The timer may have fired during DNS, connect or the TLS handshake,
+        # before there was a socket to shut down.
+        if expired.is_set():
+            raise TimeoutError
         connection.request("POST", path, body, {"Content-Type": "application/json"})
         response = connection.getresponse()
-        return response.status, response.read(limit + 1)
+        answer = response.read(limit + 1)
+        # A shut-down socket reads as the end of a body without a length.
+        if expired.is_set():
+            raise TimeoutError
+        return response.status, answer
     except (OSError, http.client.HTTPException) as err:
         if expired.is_set():
             raise Unavailable(f"no answer from {connection.host} within {deadline:g} s") from None
@@ -217,7 +233,7 @@ def quote(args, digest: bytes):
 
 
 def printable(reason: str) -> str:
-    cut = reason.encode()[:MAX_REASON_BYTES].decode(errors="ignore")
+    cut = reason.encode(errors="replace")[:MAX_REASON_BYTES].decode(errors="ignore")
     return "".join(c if c.isprintable() else "?" for c in cut)
 
 
@@ -255,7 +271,7 @@ def release(args, line: dict, workdir: str) -> bytearray:
     try:
         wrapped = base64.b64decode(document.get("wrappedKey"), validate=True)
         signature = base64.b64decode(document.get("signature"), validate=True)
-    except (TypeError, binascii.Error):
+    except (TypeError, ValueError):
         raise Unavailable("wrappedKey and signature must be base64") from None
     if len(wrapped) != RSA_BITS // 8 or len(signature) != 64:
         raise Unavailable("wrappedKey or signature has the wrong length")
@@ -300,8 +316,11 @@ class Stop:
 
 
 def disk_state(args) -> str:
-    result = subprocess.run([args.confos_user_data, "status"], stdin=subprocess.DEVNULL,
-                            capture_output=True, text=True)
+    try:
+        result = subprocess.run([args.confos_user_data, "status"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, errors="replace")
+    except OSError as err:
+        return f"unknown ({err})"
     if result.returncode:
         return f"unknown ({result.stderr.strip()})"
     return result.stdout.strip()
@@ -327,15 +346,23 @@ def attempt(args, line: dict, command: str) -> bool:
     except Exception as err:  # Any other failure is retried, never a failed unit.
         log(f"attempt failed: {type(err).__name__}: {err}")
     finally:
-        key[:] = bytes(len(key))
-        shutil.rmtree(workdir, ignore_errors=True)
+        with Stop.deferred():
+            key[:] = bytes(len(key))
+            shutil.rmtree(workdir, ignore_errors=True)
     return False
+
+
+def pubkey_line(path: str) -> dict | None:
+    """The settings of the key-release line in the pubkey file at path."""
+    # Bytes, not text mode: universal newlines would split a line at a bare
+    # CR that sshd and the key-release service read as part of it.
+    with open(path, "rb") as f:
+        return launch_line(f.read().decode())
 
 
 def run(args) -> int:
     try:
-        with open(args.pubkey, encoding="utf-8") as f:
-            line = launch_line(f.read())
+        line = pubkey_line(args.pubkey)
     except FileNotFoundError:
         return 0
     except (Invalid, UnicodeDecodeError) as err:
@@ -343,19 +370,33 @@ def run(args) -> int:
         return 0
     if line is None:
         return 0
+    # Left by an earlier run that was killed outright.
+    for stale in glob.glob(os.path.join(args.run_dir, "user-data-key.*")):
+        shutil.rmtree(stale, ignore_errors=True)
     delay = args.initial_backoff
+    waits = 0
     while True:
         state = disk_state(args)
+        waiting = state == "absent" or state.startswith("unknown")
+        waits = waits + 1 if waiting else 0
         if state == "unlocked":
             log("user-data is unlocked")
             return 0
+        command = None
         if state == "locked":
             command = "unlock"
         elif state == "uninitialised" and line["init"]:
             command = "init"
         elif state == "open":
-            # Mapped but not mounted, as in the middle of a manual unlock.
-            command = None
+            # Mapped but not mounted, as in the middle of a manual unlock;
+            # `confos-user-data lock` also closes a mapping a failed command left.
+            pass
+        elif waiting:
+            # The disk may show up late, and status may fail once.
+            if waits > MAX_WAITS:
+                log(f"user-data is still {state}; giving up")
+                return 0
+            log(f"user-data is {state}")
         else:
             log(f"user-data is {state}; nothing to fetch a key for")
             return 0

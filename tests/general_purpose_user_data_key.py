@@ -2,14 +2,23 @@
 """The user-data key fetcher's launch line, report data and signature check,
 against the golden vectors of confos-user-data-key/v1."""
 
+import argparse
 import base64
+import contextlib
+import http.client
 import importlib.machinery
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,8 +64,8 @@ class LineTests(unittest.TestCase):
         }
         for name, document in cases.items():
             with self.subTest(name):
-                got = fetcher.parse_document(document)
-                self.assertEqual(got["url"], json.loads(document)["url"])
+                got, want = fetcher.parse_document(document)["url"], json.loads(document)["url"]
+                self.assertEqual(got, want, f"parse_document({document!r})[url] = {got!r}, want {want!r}")
 
     def test_refuses(self):
         def document(**fields):
@@ -81,6 +90,16 @@ class LineTests(unittest.TestCase):
             "fragment": document(url=URL + "#x"),
             "ampersand": document(url=URL + "&x"),
             "bad port": document(url="https://keys.example.com:99999/"),
+            "empty port": document(url="https://keys.example.com:/v1"),
+            "zero port": document(url="https://keys.example.com:0/v1"),
+            "upper-case scheme": document(url="HTTPS://keys.example.com/v1"),
+            "unclosed IPv6 bracket": document(url="https://[::1/v1"),
+            "bracketed name": document(url="https://[x]/v1"),
+            "non-ASCII url": document(url="https://kéys.example.com/v1"),
+            "lone surrogate in url": VECTORS["document"].replace("keys.", "\\ud800keys."),
+            "lone surrogate field": VECTORS["document"][:-1] + ',"\\ud800":1}',
+            "non-ASCII release key": document(releaseKeys=["é"]),
+            "deep nesting": "[" * 100000 + "]" * 100000,
             "long url": document(url="https://keys.example.com/" + "a" * 500),
             "empty key name": document(key=""),
             "dot": document(key="."),
@@ -102,7 +121,7 @@ class LineTests(unittest.TestCase):
         }
         for name, refused in cases.items():
             with self.subTest(name):
-                with self.assertRaises(fetcher.Invalid, msg=f"parse_document({refused!r}) accepted"):
+                with self.assertRaises(fetcher.Invalid, msg=f"parse_document({refused[:200]!r}) = accepted, want Invalid"):
                     fetcher.parse_document(refused)
 
     def test_lines_in_the_file(self):
@@ -118,8 +137,29 @@ class LineTests(unittest.TestCase):
         }
         for name, text in refused.items():
             with self.subTest(name):
-                with self.assertRaises(fetcher.Invalid):
+                with self.assertRaises(fetcher.Invalid, msg=f"launch_line({text!r}) = accepted, want Invalid"):
                     fetcher.launch_line(text)
+
+    def test_file_bytes(self):
+        ssh = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN3rqB042NenyM+fGqjpQ19oA+lo1FMJ+R4K9hwwfyw/ c"
+        cases = {
+            "LF": (f"{ssh}\n{VECTORS['line']}\n".encode(), "line"),
+            "CRLF": (f"{ssh}\r\n{VECTORS['line']}\r\n".encode(), "Invalid"),
+            # sshd reads this as one key line with a comment; so does the guest.
+            "bare CR before the line": (f"{ssh}\r{VECTORS['line']}\n".encode(), "none"),
+            "not UTF-8": (f"{VECTORS['line']}\n".encode() + b"\xff\n", "UnicodeDecodeError"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pubkey"
+            for name, (data, want) in cases.items():
+                with self.subTest(name):
+                    path.write_bytes(data)
+                    try:
+                        line = fetcher.pubkey_line(str(path))
+                        got = "none" if line is None else "line"
+                    except (fetcher.Invalid, UnicodeDecodeError) as err:
+                        got = "Invalid" if isinstance(err, fetcher.Invalid) else type(err).__name__
+                    self.assertEqual(got, want, f"pubkey_line({data!r}) = {got}, want {want}")
 
 
 class WireTests(unittest.TestCase):
@@ -160,6 +200,222 @@ class WireTests(unittest.TestCase):
         self.assertTrue(got.startswith("?[31mred?"), got)
 
 
+def serve_once(answer):
+    """A loopback server that reads one request and calls answer(connection)."""
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        with listener:
+            connection, _ = listener.accept()
+            with connection:
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    data += connection.recv(4096)
+                with contextlib.suppress(OSError):
+                    answer(connection)
+
+    threading.Thread(target=serve, daemon=True).start()
+    return listener.getsockname()[1]
+
+
+class PostTests(unittest.TestCase):
+    def test_deadline_covers_the_exchange(self):
+        def trickle(connection):
+            connection.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            for _ in range(50):
+                connection.sendall(b"x")
+                time.sleep(0.1)
+
+        def prompt(connection):
+            connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+
+        class SlowConnect(http.client.HTTPConnection):
+            def connect(self):
+                time.sleep(1)
+                super().connect()
+
+        cases = {
+            "body trickled after Connection: close": (http.client.HTTPConnection, trickle),
+            "slow connect": (SlowConnect, prompt),
+        }
+        for name, (connection_type, answer) in cases.items():
+            with self.subTest(name):
+                connection = connection_type("127.0.0.1", serve_once(answer), timeout=2)
+                start = time.monotonic()
+                with self.assertRaises(fetcher.Unavailable, msg=f"post({name}) = an answer, want Unavailable"):
+                    fetcher.post(connection, "/", b"{}", 1 << 16, 0.5)
+                elapsed = time.monotonic() - start
+                self.assertLess(elapsed, 1.9, f"post({name}) took {elapsed:.1f} s, want the 0.5 s deadline")
+
+
+class StopTests(unittest.TestCase):
+    def setUp(self):
+        fetcher.Stop.pending = fetcher.Stop.busy = False
+        self.addCleanup(setattr, fetcher.Stop, "pending", False)
+
+    def test_idle_stop_exits_at_once(self):
+        with self.assertRaises(SystemExit):
+            fetcher.Stop.handle()
+
+    def test_stop_waits_for_the_command(self):
+        ran = []
+        with self.assertRaises(SystemExit):
+            with fetcher.Stop.deferred():
+                fetcher.Stop.handle()
+                ran.append("after the signal")
+        self.assertEqual(ran, ["after the signal"], f"deferred() body = {ran}, want it to finish")
+        self.assertFalse(fetcher.Stop.busy)
+
+
+FAKE_TOOL = """#!/bin/sh
+echo "$*" >> "$0.calls"
+[ "$1" = status ] || exit 0
+n=$(grep -c '^status' "$0.calls")
+state=$(sed -n "${n}p" "$0.states")
+[ -n "$state" ] || state=$(tail -n 1 "$0.states")
+[ "$state" = fail ] && { echo boom >&2; exit 1; }
+echo "$state"
+"""
+
+
+class RunTests(unittest.TestCase):
+    """run() through the pubkey file, with a stand-in confos-user-data."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.tool = self.dir / "confos-user-data"
+        self.tool.write_text(FAKE_TOOL)
+        self.tool.chmod(0o755)
+        self.attempts = []
+        original = fetcher.attempt
+        fetcher.attempt = lambda args, line, command: self.attempts.append(command) or False
+        self.addCleanup(setattr, fetcher, "attempt", original)
+
+    def run_fetcher(self, pubkey: bytes, states: list[str]):
+        (self.dir / "pubkey").write_bytes(pubkey)
+        (self.dir / "confos-user-data.states").write_text("\n".join(states) + "\n")
+        args = argparse.Namespace(pubkey=str(self.dir / "pubkey"), confos_user_data=str(self.tool),
+                                  run_dir=str(self.dir), initial_backoff=0.001, max_backoff=0.001)
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = fetcher.run(args)
+        calls = self.dir / "confos-user-data.calls"
+        return code, calls.read_text().split("\n")[:-1] if calls.exists() else []
+
+    def test_invalid_lines_are_refused_without_a_crash(self):
+        bad = {
+            "unclosed IPv6 bracket": VECTORS["line"].replace("keys.example.com", "[::1"),
+            "non-ASCII release key": VECTORS["line"].replace(KEY, "é"),
+            "deep nesting": "# confos-user-data-key/v1 " + "[" * 100000,
+            "CRLF": VECTORS["line"] + "\r",
+        }
+        for name, text in bad.items():
+            with self.subTest(name):
+                got = self.run_fetcher(text.encode() + b"\n", ["locked"])
+                self.assertEqual(got, (0, []), f"run({name}) = {got}, want (0, []): refused, nothing run")
+
+    def test_states(self):
+        n = fetcher.MAX_WAITS
+        cases = {
+            "unlocked": (["unlocked"], ["status"], []),
+            "locked, then unlocked by hand": (["locked", "locked", "unlocked"], ["status"] * 3, ["unlock", "unlock"]),
+            "blank, init": (["uninitialised", "unlocked"], ["status"] * 2, ["init"]),
+            "foreign": (["foreign"], ["status"], []),
+            # A manual unlock is between open and mount: wait, run nothing.
+            "open, then unlocked": (["open", "open", "open", "unlocked"], ["status"] * 4, []),
+            "disk shows up late": (["absent", "fail", "locked", "unlocked"], ["status"] * 4, ["unlock"]),
+            "disk never shows up": (["absent"], ["status"] * (n + 1), []),
+            "status keeps failing": (["fail"], ["status"] * (n + 1), []),
+            "waits reset between failures": (["fail"] * n + ["locked"] + ["fail"] * n + ["unlocked"],
+                                             ["status"] * (2 * n + 2), ["unlock"]),
+        }
+        for name, (states, want_calls, want_attempts) in cases.items():
+            with self.subTest(name):
+                (self.dir / "confos-user-data.calls").unlink(missing_ok=True)
+                self.attempts.clear()
+                got = self.run_fetcher(VECTORS["line"].encode() + b"\n", states)
+                self.assertEqual(got, (0, want_calls), f"run({states}) = {got}, want {(0, want_calls)}")
+                self.assertEqual(self.attempts, want_attempts,
+                                 f"run({states}) attempts = {self.attempts}, want {want_attempts}")
+
+    def test_stale_attempt_directories_are_removed(self):
+        stale = self.dir / "user-data-key.abc"
+        stale.mkdir()
+        (stale / "ephemeral.pem").write_text("x")
+        self.run_fetcher(VECTORS["line"].encode() + b"\n", ["unlocked"])
+        self.assertFalse(stale.exists(), f"run() left {stale}")
+
+
+@unittest.skipUnless(shutil.which("openssl"), "needs the openssl CLI")
+class ReleaseTests(unittest.TestCase):
+    """release() against an in-process key-release service."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.signer = os.path.join(cls.tmp.name, "release.pem")
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", cls.signer], check=True)
+        der = subprocess.run(["openssl", "pkey", "-in", cls.signer, "-pubout", "-outform", "DER"],
+                             check=True, capture_output=True).stdout
+        cls.line = {"url": URL, "key": "prod-db", "release_keys": [der[-32:]], "init": False}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        for name, stand_in in (("quote", lambda args, digest: {}), ("post", self.post)):
+            self.addCleanup(setattr, fetcher, name, getattr(fetcher, name))
+            setattr(fetcher, name, stand_in)
+        workdir = tempfile.TemporaryDirectory()
+        self.addCleanup(workdir.cleanup)
+        self.workdir = workdir.name
+        self.answer = None
+
+    def openssl(self, *args, input=None):
+        return subprocess.run(["openssl", *args], input=input, check=True, capture_output=True).stdout
+
+    def post(self, connection, path, body, limit, deadline):
+        request = json.loads(body)
+        der = base64.b64decode(request["publicKey"])
+        public = os.path.join(self.workdir, "service-public")
+        message = os.path.join(self.workdir, "service-message")
+        Path(public).write_bytes(der)
+        wrapped = self.openssl("pkeyutl", "-encrypt", "-pubin", "-keyform", "DER", "-inkey", public,
+                               "-pkeyopt", "rsa_padding_mode:oaep", "-pkeyopt", "rsa_oaep_md:sha256",
+                               "-pkeyopt", "rsa_mgf1_md:sha256", input=self.disk_key)
+        Path(message).write_bytes(fetcher.signed_message(request["key"], der, wrapped))
+        signature = self.openssl("pkeyutl", "-sign", "-inkey", self.signer, "-rawin", "-in", message)
+        answer = {"version": fetcher.RELEASE_VERSION, "wrappedKey": base64.b64encode(wrapped).decode(),
+                  "signature": base64.b64encode(signature).decode()}
+        answer = self.edit(answer) if self.edit else answer
+        data = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
+        return 200, data[:limit + 1]
+
+    def test_answers(self):
+        cases = {
+            "32-byte key": (32, None, True),
+            "256-byte key": (256, None, True),
+            "16-byte key": (16, None, False),
+            "257-byte key": (257, None, False),
+            "short wrappedKey": (32, lambda a: {**a, "wrappedKey": a["wrappedKey"][:-8]}, False),
+            "short signature": (32, lambda a: {**a, "signature": base64.b64encode(
+                base64.b64decode(a["signature"])[:63]).decode()}, False),
+            "non-ASCII signature": (32, lambda a: {**a, "signature": "é"}, False),
+            "valid but over 64 KiB": (32, lambda a: {**a, "pad": "x" * (64 << 10)}, False),
+        }
+        for name, (size, edit, want) in cases.items():
+            with self.subTest(name):
+                self.disk_key, self.edit = os.urandom(size), edit
+                try:
+                    got = bytes(fetcher.release(argparse.Namespace(timeout=1), self.line, self.workdir))
+                except fetcher.Unavailable:
+                    got = None
+                self.assertEqual(got == self.disk_key, want,
+                                 f"release({name}) = {got and got.hex()[:16]}, want released={want}")
+
+
 class UnitTests(unittest.TestCase):
     def test_unit(self):
         text = "\n".join(line for line in UNIT.read_text().splitlines() if not line.startswith("#"))
@@ -167,6 +423,7 @@ class UnitTests(unittest.TestCase):
         self.assertIn("ExecStart=/usr/lib/confai/general-purpose-user-data-key", text)
         self.assertIn("Type=exec", text)
         self.assertIn("KillMode=mixed", text)
+        self.assertIn("TimeoutStopSec=infinity", text)
         # A unit that the runtime waits for would deadlock confos-user-data's
         # systemctl start; a mount namespace would hide the mount.
         for word in ("Before=", "ProtectSystem", "PrivateTmp", "PrivateDevices", "ProtectHome", "PrivateMounts",

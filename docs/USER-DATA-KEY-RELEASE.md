@@ -49,8 +49,9 @@ guest refuses any other encoding of the same values, so a line has one form
 and you can compute the launch binding before the launch.
 
 - `url`: an `https` URL with a host and no user info, query or fragment, at
-  most 512 bytes. The guest also refuses `&` and any character JSON would
-  escape, so the line reads the same from any JSON encoder.
+  most 512 bytes. It starts with `https://` in lower case; a port, when
+  present, is 1 to 65535. The guest also refuses `&` and any character JSON
+  would escape, so the line reads the same from any JSON encoder.
 - `key`: the key's name at the service, 1 to 128 characters of
   `[A-Za-z0-9._-]`, never `.` or `..`.
 - `releaseKeys`: 1 to 4 distinct Ed25519 public keys, each the standard
@@ -59,8 +60,10 @@ and you can compute the launch binding before the launch.
   an `uninitialised` disk with the released key. Without it the guest only
   unlocks.
 
-sshd reads the line as a comment. The guest refuses the file, logs why and
-fetches nothing if it has more than one such line or an invalid one.
+sshd reads the line as a comment. Lines end with LF only: a CR stays part of
+the line, so a line ending in CRLF is invalid. The guest refuses the file,
+logs why and fetches nothing if it has more than one such line or an invalid
+one.
 
 ## The exchange
 
@@ -149,11 +152,15 @@ disk.
 - It retries with backoff, from 5 s up to 5 min, while the service is
   unavailable or refuses, and stops once the disk is `unlocked`. A tenant
   can still unlock by hand over SSH; `confos-user-data` holds a lock, so the
-  two never run at once.
+  two never run at once. It waits a few rounds for a disk that is `absent` or
+  a status that fails, then gives up until the next boot.
+- A stop waits for a running `confos-user-data` to finish, so a shutdown
+  never interrupts `init` mid-format.
 - HTTPS uses the system CA store, a 30 s timeout for the whole exchange, no
   redirects and no proxy.
 - The RSA private key and the files `openssl` reads live in a 0700 directory
-  on `/run`, which is RAM, removed after each attempt. The disk key goes to
+  on `/run`, which is RAM, removed after each attempt and at the next start
+  if the fetcher was killed. The disk key goes to
   `confos-user-data` on stdin, never in arguments, the environment or the
   journal.
 - Once unlocked, `confos-user-data` starts containerd and Docker as after a
