@@ -12,6 +12,14 @@ a warning.
 ## [Unreleased]
 
 ### Fixed
+- `general-purpose-attest` commits a GPU answer's evidence in the quote. With
+  `"nvidia_gpu": true` it collects the GPU evidence first, returns it byte
+  for byte as `nvidia_gpu_attestation`, and quotes over the nonce, the SSH
+  host keys and the evidence's SHA-384 under the new
+  `confos/ssh-host-keys+nvidia-gpu/v1` layout. Verifiers of GPU answers must
+  follow the updated [docs/VERIFYING.md](docs/VERIFYING.md); answers without
+  GPU evidence are unchanged. **Alters measurements** of every
+  `general-purpose` image.
 - `tdx-measure extract-platform` fails on a CCEL boot variable whose name
   is not `BootOrder` or `Boot####` (upper-case hex), instead of using that
   name as a file name under `boot-vars/`.
