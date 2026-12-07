@@ -153,7 +153,8 @@ overlays share a 2G RAM tmpfs. See [CONCEPTS.md](CONCEPTS.md).
 Everything under `/` is either measured and read-only (the verity root) or
 ephemeral (the state overlays). The general-purpose images have one
 persistent disk, `user-data`: the host attaches it blank, and the tenant
-supplies its key over attested SSH after each boot. It is encrypted but not
+supplies its key over attested SSH after each boot, or the guest fetches it
+from a [key-release service](USER-DATA-KEY-RELEASE.md) the tenant runs. It is encrypted but not
 integrity-protected, so the host can corrupt or roll it back undetected. See
 [Persistent user-data](GENERAL-PURPOSE.md#persistent-user-data).
 

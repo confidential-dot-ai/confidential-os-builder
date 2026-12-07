@@ -138,9 +138,14 @@ When a verifier follows [VERIFYING.md](VERIFYING.md) and the checks pass:
   evidence at runtime. This describes the hardened layout, not `general-purpose`,
   which deliberately allows runtime writes and trusts guest administrators and
   runtime software. Its persistent user-data disk is LUKS2-encrypted with a
-  key the tenant supplies over attested SSH after each boot; it has no
-  integrity protection, so the host can corrupt or roll it back, and its
-  contents are outside the launch measurement.
+  key the tenant supplies over attested SSH after each boot, or that the
+  guest fetches from a key-release service the tenant runs
+  ([USER-DATA-KEY-RELEASE.md](USER-DATA-KEY-RELEASE.md)). That service and
+  its release key are in the tenant's trust domain: whoever holds the release
+  private key can hand the guest any key, and the service releases the disk
+  key to any genuine guest launched with the same image and `pubkey` file.
+  The disk has no integrity protection, so the host can corrupt or roll it
+  back, and its contents are outside the launch measurement.
   Unrestricted guest networking requires application authentication and
   transport encryption.
 - **Some `/etc` paths intentionally resolve to runtime state** —
