@@ -114,6 +114,9 @@ For KubeVirt, attach:
   `pubkey`. Put one OpenSSH public key per line; supply customer and operator
   keys here, not in the image. The initrd binds the exact bundle into RTMR[3].
   It may also carry one workload line; see [OCI workloads](#oci-workloads).
+  It may carry one `# confos-user-data-key/v1` line, which has the guest
+  fetch its user-data key at boot; see
+  [User-data key release](USER-DATA-KEY-RELEASE.md).
   On `general-purpose-gpu` it may carry `# confos-gpu-metrics/v1`, which
   serves the GPUs' metrics on 9400 beyond loopback; see
   [GPU metrics](GPU-CC-OPERATIONS.md#6-gpu-metrics-on-port-9400-general-purpose-gpu-only).
@@ -137,8 +140,10 @@ network; lower it if the actual underlay requires that.
 
 The user-data disk survives reboots and the host only ever sees its
 ciphertext. Neither TDX nor SNP gives the guest a sealing key the operator
-cannot reproduce, so the key comes from the tenant, over SSH, after each boot.
-Nothing about it is on the launch disk, which the host can read.
+cannot reproduce, so the key comes from the tenant after each boot: over
+SSH, or from a key-release service the tenant runs (see
+[Unattended unlock](#unattended-unlock)). The key is never on the launch
+disk, which the host can read.
 
 Until it is unlocked, the disk stays closed and containerd, Docker and the
 metrics collector stay down, unless the guest runs an
@@ -194,11 +199,29 @@ Limits:
   then read as garbage, or roll back the disk, or single sectors, to older
   ciphertext, without the guest noticing. The host also sees which sectors
   are written and when.
-- No unattended restart. A rebooted guest waits for the tenant. Unlocking
-  without a person needs a tenant-run key service that verifies the guest
-  first; that is not part of this image.
+- A rebooted guest waits for the tenant, unless its `pubkey` file names a
+  key-release service; see [Unattended unlock](#unattended-unlock).
 - Guest root sees the unlocked data, as with any runtime state (see
   [the threat model](THREAT_MODEL.md)).
+
+### Unattended unlock
+
+To have the guest unlock the disk at boot by itself, run a key-release
+service next to your HashiCorp Vault, cloud KMS or other key store, and add
+one line to the `pubkey` file:
+
+```text
+# confos-user-data-key/v1 {"url":"https://keys.example.com/v1/release","key":"prod-db","releaseKeys":["<base64>"],"init":true}
+```
+
+`general-purpose-user-data-key` then sends a quote to the service, which
+checks the image and the launch binding of the `pubkey` file and answers
+with the key wrapped to a key only this guest holds and signed by a release
+key the line names. The guest pipes the key into `confos-user-data unlock`,
+or `init` for a blank disk when the line has `"init":true`. It retries while
+the service is down or refuses, and a manual unlock over SSH keeps working.
+[User-data key release](USER-DATA-KEY-RELEASE.md) defines the line and the
+exchange, and what the service must check.
 
 ## OCI workloads
 

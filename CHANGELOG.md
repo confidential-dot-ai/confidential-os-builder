@@ -11,6 +11,20 @@ a warning.
 
 ## [Unreleased]
 
+### Added
+- The general-purpose images can unlock the user-data disk at boot without
+  anyone logging in. A `# confos-user-data-key/v1` line in the `pubkey` file
+  names a key-release service the tenant runs, for example in front of
+  HashiCorp Vault or a cloud KMS. `general-purpose-user-data-key.service`
+  sends it a quote over a fresh RSA key, checks the answer's Ed25519
+  signature against the line's release keys, and pipes the unwrapped key
+  into `confos-user-data unlock`, or `init` when the line has
+  `"init":true`. Without the line nothing changes. It uses python3 and the
+  `openssl` CLI already in the image; no package is added. See
+  [User-data key release](docs/USER-DATA-KEY-RELEASE.md).
+  **Alters measurements** of the `general-purpose`, `general-purpose-snp`
+  and `general-purpose-gpu` images.
+
 ### Changed
 - The general-purpose images encrypt the persistent user-data disk with a key
   the tenant supplies after each boot, and never mount it unencrypted. The
