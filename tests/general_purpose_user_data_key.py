@@ -210,7 +210,10 @@ def serve_once(answer):
             with connection:
                 data = b""
                 while b"\r\n\r\n" not in data:
-                    data += connection.recv(4096)
+                    chunk = connection.recv(4096)
+                    if not chunk:
+                        return
+                    data += chunk
                 with contextlib.suppress(OSError):
                     answer(connection)
 
@@ -390,30 +393,29 @@ class ReleaseTests(unittest.TestCase):
         answer = {"version": fetcher.RELEASE_VERSION, "wrappedKey": base64.b64encode(wrapped).decode(),
                   "signature": base64.b64encode(signature).decode()}
         answer = self.edit(answer) if self.edit else answer
-        data = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
-        return 200, data[:limit + 1]
+        return 200, json.dumps(answer).encode()[:limit + 1]
 
     def test_answers(self):
         cases = {
-            "32-byte key": (32, None, True),
-            "256-byte key": (256, None, True),
-            "16-byte key": (16, None, False),
-            "257-byte key": (257, None, False),
-            "short wrappedKey": (32, lambda a: {**a, "wrappedKey": a["wrappedKey"][:-8]}, False),
+            "32-byte key": (32, None, "released"),
+            "256-byte key": (256, None, "released"),
+            "16-byte key": (16, None, "the disk key must be"),
+            "257-byte key": (257, None, "the disk key must be"),
+            "short wrappedKey": (32, lambda a: {**a, "wrappedKey": a["wrappedKey"][:-8]}, "wrong length"),
             "short signature": (32, lambda a: {**a, "signature": base64.b64encode(
-                base64.b64decode(a["signature"])[:63]).decode()}, False),
-            "non-ASCII signature": (32, lambda a: {**a, "signature": "é"}, False),
-            "valid but over 64 KiB": (32, lambda a: {**a, "pad": "x" * (64 << 10)}, False),
+                base64.b64decode(a["signature"])[:63]).decode()}, "wrong length"),
+            "non-ASCII signature": (32, lambda a: {**a, "signature": "é"}, "must be base64"),
+            "valid but over 64 KiB": (32, lambda a: {**a, "pad": "x" * (64 << 10)}, "more than 65536 bytes"),
         }
         for name, (size, edit, want) in cases.items():
             with self.subTest(name):
                 self.disk_key, self.edit = os.urandom(size), edit
                 try:
-                    got = bytes(fetcher.release(argparse.Namespace(timeout=1), self.line, self.workdir))
-                except fetcher.Unavailable:
-                    got = None
-                self.assertEqual(got == self.disk_key, want,
-                                 f"release({name}) = {got and got.hex()[:16]}, want released={want}")
+                    key = bytes(fetcher.release(argparse.Namespace(timeout=1), self.line, self.workdir))
+                    got = "released" if key == self.disk_key else f"another key {key.hex()[:16]}"
+                except fetcher.Unavailable as err:
+                    got = str(err)
+                self.assertIn(want, got, f"release({name}) = {got!r}, want {want!r}")
 
 
 class UnitTests(unittest.TestCase):
