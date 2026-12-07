@@ -179,6 +179,17 @@ class EndpointTests(unittest.TestCase):
                 self.assertEqual((status, answer), (502, {"error": "could not obtain attestation evidence"}))
                 self.assertEqual([body.get("nvidia_gpu") for _, body in self.backend.requests], [True])
 
+    def test_without_a_quote_there_is_no_answer(self):
+        for gpu in (True, False):
+            for answer in ((500, {"error": "no quote"}), (200, b"[]"), (200, b"not json")):
+                with self.subTest(gpu=gpu, answer=answer):
+                    self.backend.requests.clear()
+                    self.backend.answer = answer
+                    status, body = self.post({"nonce": self.nonce(), "nvidia_gpu": gpu})
+                    self.assertEqual((status, body), (502, {"error": "could not obtain attestation evidence"}))
+                    asked = [request.get("nvidia_gpu") for _, request in self.backend.requests]
+                    self.assertEqual(asked, [True, None] if gpu else [None])
+
     def test_no_gpu_evidence_is_asked_for_unless_requested(self):
         self.assertEqual(self.post({"nonce": self.nonce(), "nvidia_gpu": False})[0], 200)
         self.assertEqual([body.get("nvidia_gpu") for _, body in self.backend.requests], [None])
