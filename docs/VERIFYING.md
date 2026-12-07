@@ -316,8 +316,8 @@ carries it base64-encoded, and its `version` names the GPU layout:
 To check a GPU answer, a verifier:
 
 1. decodes `nvidia_gpu_attestation` to `E` and verifies `E` as
-   attestation-api evidence with its GPU policy, with `G` as both the
-   expected report data and the GPU user nonce;
+   attestation-api evidence with its GPU policy, with the 48 bytes of `G`
+   as both the expected report data and the GPU user nonce;
 2. recomputes the digest above from its own nonce, the listed keys and
    `SHA-384(E)`, and verifies `attestation` against it, without a GPU
    policy, as for an answer without GPU evidence;
