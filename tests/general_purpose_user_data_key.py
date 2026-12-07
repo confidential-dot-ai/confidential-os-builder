@@ -8,6 +8,7 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
 
@@ -23,6 +24,8 @@ OTHER_KEY = base64.b64encode(bytes(range(32))).decode()
 
 
 def load():
+    # A __pycache__ beside the helper would end up in the image.
+    sys.dont_write_bytecode = True
     loader = importlib.machinery.SourceFileLoader("user_data_key", str(FETCHER))
     module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(module)
