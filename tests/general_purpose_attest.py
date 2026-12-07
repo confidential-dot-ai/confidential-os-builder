@@ -32,20 +32,30 @@ ED25519 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN3rqB042NenyM+fGqjpQ19oA+lo1FMJ+
 ECDSA = ("ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBNn3/UBrZYJDQZ6RtyscBySI"
          "R9iNQQ0/vw+wpoxwoq81z+kze/vHSjCCxZ0yTKlYjWqiTfsgdVxtBoBRfNt+Tqs=")
 REPORT_DATA = "95fa7453248f041d7d2ef55323a87d9a5ee4a175b5c2c6641811732dbedccfca9381a9309489c85a878de5c85dbefcf5"
+# The same for a GPU answer: the GPU request's report data, and the quote's
+# over the keys and this GPU evidence.
+GPU_EVIDENCE = b'{"platform":"tdx","evidence":{"quote":"Z3B1"},"nvidia_gpu":{"evidence_list":[]}}'
+GPU_REPORT_DATA = "f6f0410659df508ad050b2132d2bed2686470515243449b0a16f36d93183ada18f79ad11bf1627ba8e12b49c51b33cff"
+GPU_COMMITMENT = "1dc39be891b04aed6fb455fa199807f0c325321bdada63bef55f591a853900cd5e0082667cb6b9ecb302c6483d4c1e16"
 
 
 def lp(field: bytes) -> bytes:
     return struct.pack(">I", len(field)) + field
 
 
+def b64(raw: bytes) -> str:
+    return base64.b64encode(raw).decode()
+
+
 class Backend(http.server.BaseHTTPRequestHandler):
-    """attestation-api's /attest: records each request and answers as told."""
+    """attestation-api's /attest: records each request and answers as told,
+    with gpu_answer when GPU evidence is asked for."""
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append((self.path, body))
-        status, answer = self.server.answer
-        data = json.dumps(answer).encode()
+        status, answer = self.server.gpu_answer if body.get("nvidia_gpu") else self.server.answer
+        data = answer if isinstance(answer, bytes) else json.dumps(answer).encode()
         self.send_response(status)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -68,6 +78,7 @@ class EndpointTests(unittest.TestCase):
         self.backend = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Backend)
         self.backend.requests = []
         self.backend.answer = (200, {"platform": "tdx", "evidence": {"quote": "c2lnbmVk"}})
+        self.backend.gpu_answer = (200, GPU_EVIDENCE)
         threading.Thread(target=self.backend.serve_forever, daemon=True).start()
         self.addCleanup(self.backend.server_close)
         self.addCleanup(self.backend.shutdown)
@@ -126,10 +137,51 @@ class EndpointTests(unittest.TestCase):
         expected = base64.b64encode(bytes.fromhex(REPORT_DATA)).decode()
         self.assertEqual(len(set(asked + [expected])), 3)
 
-    def test_gpu_evidence_is_passed_through_when_asked_for(self):
-        self.assertEqual(self.post({"nonce": self.nonce(), "nvidia_gpu": True})[0], 200)
+    def test_the_gpu_commitment_is_the_documented_layout(self):
+        blobs = [base64.b64decode(line.split()[1]) for line in sorted([ED25519, ECDSA])]
+        gpu_nonce = lp(b"confos/nvidia-gpu-nonce/v1") + lp(NONCE)
+        self.assertEqual(hashlib.sha384(gpu_nonce).hexdigest(), GPU_REPORT_DATA)
+        encoded = (lp(b"confos/ssh-host-keys+nvidia-gpu/v1") + lp(NONCE) + b"".join(lp(blob) for blob in blobs)
+                   + lp(hashlib.sha384(GPU_EVIDENCE).digest()))
+        self.assertEqual(hashlib.sha384(encoded).hexdigest(), GPU_COMMITMENT)
+
+    def test_the_quote_commits_to_the_gpu_evidence_it_comes_with(self):
+        status, answer = self.post({"nonce": self.nonce(), "nvidia_gpu": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(answer, {
+            "version": "confos/ssh-host-keys+nvidia-gpu/v1",
+            "ssh_host_keys": [ECDSA, ED25519],
+            "nvidia_gpu_attestation": b64(GPU_EVIDENCE),
+            "attestation": {"platform": "tdx", "evidence": {"quote": "c2lnbmVk"}},
+        })
+        # The GPU evidence first, then a quote without GPU evidence over it.
+        self.assertEqual(self.backend.requests, [
+            ("/attest", {"report_data": b64(bytes.fromhex(GPU_REPORT_DATA)), "nvidia_gpu": True}),
+            ("/attest", {"report_data": b64(bytes.fromhex(GPU_COMMITMENT))}),
+        ])
+
+    def test_other_gpu_evidence_is_another_commitment(self):
+        self.backend.gpu_answer = (200, GPU_EVIDENCE.replace(b"[]", b"[{}]"))
+        status, answer = self.post({"nonce": self.nonce(), "nvidia_gpu": True})
+        self.assertEqual(status, 200)
+        evidence = base64.b64decode(answer["nvidia_gpu_attestation"])
+        self.assertEqual(evidence, self.backend.gpu_answer[1])
+        quoted = self.backend.requests[-1][1]["report_data"]
+        self.assertNotIn(quoted, (b64(bytes.fromhex(GPU_COMMITMENT)), b64(bytes.fromhex(REPORT_DATA))))
+
+    def test_without_gpu_evidence_there_is_no_quote(self):
+        for gpu_answer in ((200, {"platform": "tdx", "evidence": {"quote": "Z3B1"}}),
+                           (200, b"[]"), (200, b"not json"), (500, {"error": "no GPU"})):
+            with self.subTest(gpu_answer=gpu_answer):
+                self.backend.requests.clear()
+                self.backend.gpu_answer = gpu_answer
+                status, answer = self.post({"nonce": self.nonce(), "nvidia_gpu": True})
+                self.assertEqual((status, answer), (502, {"error": "could not obtain attestation evidence"}))
+                self.assertEqual([body.get("nvidia_gpu") for _, body in self.backend.requests], [True])
+
+    def test_no_gpu_evidence_is_asked_for_unless_requested(self):
         self.assertEqual(self.post({"nonce": self.nonce(), "nvidia_gpu": False})[0], 200)
-        self.assertEqual([body.get("nvidia_gpu") for _, body in self.backend.requests], [True, None])
+        self.assertEqual([body.get("nvidia_gpu") for _, body in self.backend.requests], [None])
 
     def test_a_caller_cannot_name_what_the_quote_covers(self):
         chosen = base64.b64encode(bytes(48)).decode()
