@@ -37,6 +37,7 @@ RUN mkdir /broker && cd /broker \\
  && openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out other-rsa.pem
 """
 URL = "https://localhost:8443/v1/release"
+DISK_READY = "/run/test-disk-attached"
 
 ATTESTATION_API = r'''#!/usr/bin/env python3
 # Echoes the report data back as the "evidence".
@@ -81,8 +82,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.answer(403, {"error": "\x1b[31mpolicy says no " + "x" * 1000})
         if mode == "error":
             return self.answer(500, {"error": "boom"})
-        if mode == "big":
-            return self.answer(200, {"version": "confos-user-data-key-release/v1", "pad": "x" * 70000})
         if mode == "redirect":
             self.send_response(307)
             self.send_header("Location", "https://localhost:8443/elsewhere")
@@ -106,9 +105,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 f.write(b"confos-user-data-key-release/v1\0" + lp(name.encode()) + lp(der) + lp(wrapped))
             signer = "/broker/other.pem" if mode == "badsig" else "/broker/release.pem"
             signature = openssl("pkeyutl", "-sign", "-inkey", signer, "-rawin", "-in", message)
-        self.answer(200, {"version": "confos-user-data-key-release/v1",
-                          "wrappedKey": base64.b64encode(wrapped).decode(),
-                          "signature": base64.b64encode(signature).decode()})
+        answer = {"version": "confos-user-data-key-release/v1",
+                  "wrappedKey": base64.b64encode(wrapped).decode(),
+                  "signature": base64.b64encode(signature).decode()}
+        if mode == "big":
+            # Valid in every other way, so only the size cap refuses it.
+            answer["pad"] = "x" * 70000
+        self.answer(200, answer)
 
     def answer(self, status, body):
         data = json.dumps(body).encode()
@@ -158,7 +161,9 @@ class KeyReleaseBootTests(base.UserDataTests):
         dropin.mkdir()
         (dropin / "test.conf").write_text(
             "[Service]\nExecStart=\nExecStart=/usr/lib/confai/general-purpose-user-data-key "
-            "--timeout 3 --initial-backoff 1 --max-backoff 2\n")
+            "--timeout 3 --initial-backoff 1 --max-backoff 2\n"
+            # Start only once the harness has attached the disk.
+            f"ExecStartPre=/bin/sh -c 'until test -e {DISK_READY}; do sleep 0.2; done'\n")
         for path, text in (("usr/local/bin/attestation-api", ATTESTATION_API), ("usr/local/bin/stub-broker", BROKER)):
             (root / path).write_text(text)
             (root / path).chmod(0o755)
@@ -176,6 +181,11 @@ class KeyReleaseBootTests(base.UserDataTests):
             with open(root / "pubkey", "a") as f:
                 f.write(self.line + "\n")
         return root
+
+    def attach(self, name, bus):
+        device = super().attach(name, bus)
+        self.sh(f"touch {DISK_READY}")
+        return device
 
     def wait(self, condition, what, timeout=60):
         deadline = time.monotonic() + timeout
@@ -270,12 +280,25 @@ class KeyReleaseBootTests(base.UserDataTests):
         self.mode = "badsig"
         self.line = "# confos-user-data-key/v1 " + self.document(init=True)
         self.boot()
-        for mode in ("badsig", "wrongwrap", "wrongkey", "refuse", "error", "big", "redirect", "hang"):
+        reasons = {
+            "badsig": "not signed by a release key of the launch line",
+            "wrongwrap": "openssl pkeyutl failed",
+            "wrongkey": "confos-user-data unlock: ",
+            "refuse": "refused: ?[31mpolicy says no",
+            "error": "answered 500",
+            "big": "answered more than 65536 bytes",
+            "redirect": "answered 307",
+            "hang": "no answer from localhost within 3 s",
+        }
+        for mode, reason in reasons.items():
             with self.subTest(mode=mode):
+                logged = len(self.journal().splitlines())
                 self.sh(f"echo {mode} > /broker/mode")
                 seen = len(self.requests())
                 # Two more requests: at least one whole attempt in this mode.
                 self.wait(lambda: len(self.requests()) >= seen + 2, f"two requests in mode {mode}")
+                self.wait(lambda: reason in "\n".join(self.journal().splitlines()[logged:]),
+                          f"the fetcher to log {reason!r} in mode {mode}")
                 self.assertEqual("locked", self.status())
                 self.assert_runtime("inactive")
                 self.assertEqual("active", self.fetcher())
