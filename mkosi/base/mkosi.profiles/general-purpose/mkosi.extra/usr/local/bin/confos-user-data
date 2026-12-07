@@ -175,7 +175,12 @@ lock() {
         *) echo "user-data is not unlocked"; return ;;
     esac
     if [[ ! -e $OCI_WORKLOAD ]]; then
-        systemctl stop "${RUNTIME[@]}"
+        # Docker stops its containers through containerd, so containerd must
+        # outlive it, or the containers keep the disk busy. One systemctl call
+        # can run containerd's stop job first. Stopping the socket also stops
+        # docker.service and otelcol, and no connection can start Docker again.
+        systemctl stop docker.socket
+        systemctl stop containerd.service
     fi
     if mountpoint -q "$MOUNTPOINT"; then
         umount "$MOUNTPOINT"

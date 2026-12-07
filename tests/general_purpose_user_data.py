@@ -107,8 +107,10 @@ class UserDataTests(unittest.TestCase):
 
         (system / "containerd.service").write_text("[Service]\nExecStart=/bin/sleep infinity\n")
         (system / "docker.socket").write_text("[Socket]\nListenStream=/run/docker.sock\n")
+        # Docker stops its containers through containerd, so it has to stop first.
         (system / "docker.service").write_text(
-            "[Unit]\nRequires=docker.socket\nAfter=docker.socket\n[Service]\nExecStart=/bin/sleep infinity\n")
+            "[Unit]\nRequires=docker.socket\nAfter=docker.socket\n[Service]\nExecStart=/bin/sleep infinity\n"
+            "ExecStop=-/bin/sh -c 'systemctl is-active -q containerd.service && touch /run/docker-stopped-first'\n")
         for unit in ("containerd.service", "docker.service", "docker.socket"):
             shutil.copytree(EXTRA / f"etc/systemd/system/{unit}.d", system / f"{unit}.d")
         (system / "otelcol.service").write_text(strip_exec(OTELCOL.read_text()))
@@ -257,6 +259,8 @@ class UserDataTests(unittest.TestCase):
         self.succeeds(self.tool("lock"))
         self.assertEqual("locked", self.status())
         self.assert_runtime("inactive")
+        self.assertEqual(0, self.sh("test -e /run/docker-stopped-first", check=False).returncode,
+                         "lock stopped containerd before Docker")
         refused = self.tool("init", key=self.key)
         self.assertNotEqual(0, refused.returncode)
         self.assertIn("--wipe", refused.stderr)
