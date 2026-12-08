@@ -90,19 +90,19 @@ mkdir -p "$STAGE/opt/nccl-tests/src"
 tar -xzf "$tests_archive" -C "$STAGE/opt/nccl-tests/src" \
     --strip-components=1
 
-# NVIDIA dcgm-exporter 4.8.4 with DCGM 4.6.1, from NVIDIA's own image by
-# digest: index sha256:148b0c025e5f2850256816fa33754fbf4733b7a086697a95613fc0ba3db5b003,
-# linux/amd64 manifest sha256:804c17f67ab63e8a4dd5301546beefaa104129f833dae4a68f5ff7c4819f471b.
+# NVIDIA dcgm-exporter 4.10.0 with DCGM 4.8.0, from NVIDIA's own image by
+# digest: index sha256:6cb85cec88759cd5c71565db2dc9b77588ab3a43981bdc87ac5258589bdee1ed,
+# linux/amd64 manifest sha256:5da8030ff0bb5774d37f8de2898523ca52f40943e376994c67b653b05d60dfcb.
 # confidential-inference's SGLang image pins the same digest. NVIDIA publishes
 # no exporter package, so the three layers that hold the exporter, the DCGM
 # libraries and their licenses are fetched by blob digest and checked.
-readonly DCGM_EXPORTER_VERSION="4.8.4"
-readonly DCGM_VERSION="4.6.1"
+readonly DCGM_EXPORTER_VERSION="4.10.0"
+readonly DCGM_VERSION="4.8.0"
 readonly DCGM_REGISTRY="https://nvcr.io"
 readonly DCGM_REPOSITORY="nvidia/k8s/dcgm-exporter"
-readonly DCGM_EXPORTER_LAYER="6eec2288f04d592e7a987cae225129b67a5dcad0e8aee5fea156ee31689b628d"
-readonly DCGM_LIBRARY_LAYER="97f08c823d26f6cdddea9994b932ce7dc16d9b61c0441aec31fd6475e498f169"
-readonly DCGM_LICENSE_LAYER="c58be49ed8afc0e93f37fd7d370d7b23b1e4a2f70e1acd491801480096dc1cfa"
+readonly DCGM_EXPORTER_LAYER="5b4258b04689de4963e497d4712ea3a8fb0006a8296c2b51669c096632d741a6"
+readonly DCGM_LIBRARY_LAYER="95134433e896405b110c201e06d5416ee5e99840e67c0934d41b0cab97728e63"
+readonly DCGM_LICENSE_LAYER="55a9651f125c643f945b9c70994f41ef41aafd9747470fd6c6bb4cb57d9accfb"
 
 fetch_dcgm_layer() {
     local digest="$1" output="$2" cached token
@@ -130,10 +130,15 @@ for digest in "$DCGM_EXPORTER_LAYER" "$DCGM_LIBRARY_LAYER" "$DCGM_LICENSE_LAYER"
 done
 install -D -m 0755 "$dcgm/usr/bin/dcgm-exporter" "$STAGE/usr/local/bin/dcgm-exporter"
 # Only the exporter loads these, through its unit's LD_LIBRARY_PATH, so they
-# stay out of the image's linker cache.
-install -d -m 0755 "$STAGE/opt/dcgm/lib"
+# stay out of the image's linker cache. libdcgm finds its modules next to
+# itself ($ORIGIN) and error_thresholds.yaml under ../share; its host engine
+# does not start without that file.
+install -d -m 0755 "$STAGE/opt/dcgm/lib" "$STAGE/opt/dcgm/share"
 cp -a "$dcgm"/usr/lib/x86_64-linux-gnu/libdcgm*.so* \
-    "$dcgm"/usr/lib/x86_64-linux-gnu/libnvperf_*.so "$STAGE/opt/dcgm/lib/"
+    "$dcgm"/usr/lib/x86_64-linux-gnu/libnvperf_*.so \
+    "$dcgm"/usr/libexec/datacenter-gpu-manager-4/libdcgmmodule* \
+    "$STAGE/opt/dcgm/lib/"
+cp -a "$dcgm"/usr/share/datacenter-gpu-manager-4 "$STAGE/opt/dcgm/share/"
 install -d -m 0755 "$STAGE/opt/dcgm/licenses"
 cp -a "$dcgm"/licenses/. "$STAGE/opt/dcgm/licenses/"
 
