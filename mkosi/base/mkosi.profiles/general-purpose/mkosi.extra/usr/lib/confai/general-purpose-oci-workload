@@ -18,7 +18,7 @@ general-purpose environment. With it:
   prepare  (early in boot, before Docker's units) moves the Docker and
            containerd roots from the user-data disk, which stays locked until
            a tenant unlocks it, to /var/lib/docker-scratch and
-           /var/lib/containerd-scratch, on the encrypted scratch disk (or the
+           /var/lib/containerd-scratch, on the encrypted scratch disk (or a
            RAM tmpfs without one), so every boot pulls the image again and
            Docker checks its digest. It then writes /run/general-purpose-oci-workload,
            which lets the container runtime start without user-data.
@@ -44,6 +44,10 @@ DATA_ROOT = "/var/lib/docker-scratch"
 CONTAINERD_ROOT = "/var/lib/containerd-scratch"
 CONTAINERD_ROOT_LINE = re.compile(r'^root = ".*"$', re.MULTILINE)
 MARKER_PATH = "/run/general-purpose-oci-workload"
+# The initrd's encrypted scratch filesystem, which backs the state overlays.
+SCRATCH_DEVICE = "/dev/mapper/scratch"
+# As the initrd sizes the state tmpfs when there is no scratch disk.
+TMPFS_OPTIONS = "size=2G,nosuid,nodev"
 GPU_CDI_SPEC = "/var/run/cdi/nvidia.yaml"
 # A registry host (with a dot, a port or localhost), a lowercase repository
 # path, and a digest. A tag is never enough: the digest is what is bound.
@@ -103,9 +107,33 @@ def replace(path, text):
     os.replace(tmp, path)
 
 
-def prepare(daemon_json, containerd_toml, marker):
+def back_roots(mount, umount, scratch_device, run_dir):
+    """Mount a directory of the scratch filesystem, or of a tmpfs, on each
+    runtime root. /var is an overlay, and containerd's overlayfs snapshotter
+    cannot put its upper directories on an overlay."""
+    if os.path.ismount(CONTAINERD_ROOT):
+        return
+    staging = tempfile.mkdtemp(prefix="oci-roots.", dir=run_dir)
+    if os.path.exists(scratch_device):
+        # A second mount of the filesystem the initrd made; its state
+        # directories stay where they are.
+        subprocess.run([mount, "-t", "ext4", scratch_device, staging], check=True)
+    else:
+        subprocess.run([mount, "-t", "tmpfs", "-o", TMPFS_OPTIONS, "tmpfs", staging], check=True)
+    try:
+        for root in (DATA_ROOT, CONTAINERD_ROOT):
+            source = os.path.join(staging, "oci", os.path.basename(root))
+            os.makedirs(source, mode=0o711, exist_ok=True)
+            subprocess.run([mount, "--mkdir", "--bind", source, root], check=True)
+    finally:
+        subprocess.run([umount, staging], check=True)
+        os.rmdir(staging)
+
+
+def prepare(daemon_json, containerd_toml, marker, mounts):
     """Point the Docker and containerd roots at encrypted scratch, keeping
     every other setting, then mark the runtime free to start."""
+    back_roots(*mounts)
     try:
         with open(daemon_json, encoding="utf-8") as f:
             config = json.load(f)
@@ -151,6 +179,10 @@ def main(argv=None):
     parser.add_argument("--daemon-json", default="/etc/docker/daemon.json")
     parser.add_argument("--containerd-toml", default="/etc/containerd/config.toml")
     parser.add_argument("--marker", default=MARKER_PATH)
+    parser.add_argument("--mount", default="/usr/bin/mount")
+    parser.add_argument("--umount", default="/usr/bin/umount")
+    parser.add_argument("--scratch-device", default=SCRATCH_DEVICE)
+    parser.add_argument("--run-dir", default="/run")
     parser.add_argument("--docker", default="/usr/bin/docker")
     parser.add_argument("--gpu-cdi-spec", default=GPU_CDI_SPEC)
     args = parser.parse_args(argv)
@@ -162,7 +194,8 @@ def main(argv=None):
     if spec is None:
         return 0
     if args.step == "prepare":
-        prepare(args.daemon_json, args.containerd_toml, args.marker)
+        prepare(args.daemon_json, args.containerd_toml, args.marker,
+                (args.mount, args.umount, args.scratch_device, args.run_dir))
     else:
         start(spec, args.docker, args.gpu_cdi_spec)
     return 0

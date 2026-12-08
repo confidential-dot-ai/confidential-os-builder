@@ -5,6 +5,7 @@ against a stand-in for docker."""
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import shutil
@@ -40,6 +41,14 @@ class RunnerTests(unittest.TestCase):
         self.docker.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {self.calls}\n[ "$1" != pull ] || [ ! -e {self.dir}/pull-fails ]\n')
         self.docker.chmod(0o755)
         self.gpu = self.dir / "nvidia.yaml"
+        self.mounts = self.dir / "mounts"
+        # umount uncovers the empty staging directory again.
+        for tool, effect in (("mount", ""), ("umount", 'rm -r "$1"/oci\n')):
+            stub = self.dir / tool
+            stub.write_text(f'#!/bin/sh\nprintf "{tool} %s\\n" "$*" >> {self.mounts}\n{effect}')
+            stub.chmod(0o755)
+        self.scratch = self.dir / "scratch"
+        self.run_dir = self.dir / "run"
 
     def bundle(self, *workloads, keys=(KEY,)):
         lines = list(keys) + ["# confos-oci-workload/v1 " + (w if isinstance(w, str) else json.dumps(w)) for w in workloads]
@@ -49,11 +58,27 @@ class RunnerTests(unittest.TestCase):
         return subprocess.run(
             [sys.executable, "-I", str(RUNNER), step, "--pubkey", str(self.pubkey), "--daemon-json", str(self.daemon),
              "--containerd-toml", str(self.containerd), "--marker", str(self.marker),
-             "--docker", str(self.docker), "--gpu-cdi-spec", str(self.gpu)],
+             "--docker", str(self.docker), "--gpu-cdi-spec", str(self.gpu),
+             "--mount", str(self.dir / "mount"), "--umount", str(self.dir / "umount"),
+             "--scratch-device", str(self.scratch), "--run-dir", str(self.run_dir)],
             capture_output=True, text=True)
 
     def docker_calls(self):
         return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def mount_calls(self):
+        """The mount and umount calls, with the random staging directory as STAGING."""
+        if not self.mounts.exists():
+            return []
+        self.assertEqual(list(self.run_dir.glob("oci-roots.*")), [], "the staging directory must be removed")
+        staging = re.escape(str(self.run_dir)) + r"/oci-roots\.\w+"
+        return [re.sub(staging, "STAGING", line) for line in self.mounts.read_text().splitlines()]
+
+    def roots_on(self, backing):
+        return [f"mount {backing} STAGING",
+                "mount --mkdir --bind STAGING/oci/docker-scratch /var/lib/docker-scratch",
+                "mount --mkdir --bind STAGING/oci/containerd-scratch /var/lib/containerd-scratch",
+                "umount STAGING"]
 
     def test_no_workload_changes_nothing(self):
         for keys in ((KEY,), ()):
@@ -78,6 +103,17 @@ class RunnerTests(unittest.TestCase):
             'root = "/var/lib/user-data/containerd"', 'root = "/var/lib/containerd-scratch"'))
         self.assertTrue(self.marker.exists())
         self.assertEqual(self.docker_calls(), [])
+        # Without a scratch disk, a tmpfs sized like the initrd's state tmpfs.
+        self.assertEqual(self.mount_calls(), 2 * self.roots_on("-t tmpfs -o size=2G,nosuid,nodev tmpfs"))
+
+    def test_prepare_puts_the_roots_on_the_scratch_filesystem(self):
+        # Neither overlay /var nor anything the host supplies: the device the
+        # initrd opened with its own key.
+        self.bundle({"image": IMAGE})
+        self.scratch.touch()
+        result = self.run_step("prepare")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.mount_calls(), self.roots_on(f"-t ext4 {self.scratch}"))
 
     def test_prepare_fails_without_a_single_containerd_root(self):
         self.bundle({"image": IMAGE})
