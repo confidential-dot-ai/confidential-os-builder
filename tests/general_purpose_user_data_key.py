@@ -277,6 +277,31 @@ class WaitListeningTests(unittest.TestCase):
         self.assertLess(elapsed, 1.5, f"wait_listening(nothing listening, 0.5 s) took {elapsed:.1f} s")
 
 
+    def test_quote_waits_for_a_late_attestation_api(self):
+        probe = socket.create_server(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+
+        def late_server():
+            time.sleep(0.5)
+            with socket.create_server(("127.0.0.1", port)) as listener:
+                # The first connection is wait_listening's probe, which sends nothing.
+                while True:
+                    connection, _ = listener.accept()
+                    with connection:
+                        data = b""
+                        while chunk := connection.recv(65536):
+                            data += chunk
+                            if b"\r\n\r\n" in data:
+                                connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                                                   b"Connection: close\r\n\r\n{}")
+                                return
+
+        threading.Thread(target=late_server, daemon=True).start()
+        args = argparse.Namespace(attestation_api=f"http://127.0.0.1:{port}/attest", quote_timeout=5)
+        self.assertEqual(fetcher.quote(args, bytes(48)), {}, "quote(attestation-api listening after 0.5 s) failed")
+
+
 class StopTests(unittest.TestCase):
     def setUp(self):
         fetcher.Stop.pending = fetcher.Stop.busy = False
