@@ -59,6 +59,8 @@ MAX_EVIDENCE_BYTES = 2 * 1024 * 1024
 MAX_REASON_BYTES = 256
 # Rounds the fetcher waits for an absent disk or a failing status.
 MAX_WAITS = 5
+# Seconds to wait for attestation-api to listen at boot.
+BACKEND_WAIT = 30
 
 
 class Invalid(Exception):
@@ -215,9 +217,25 @@ def post(connection, path: str, body: bytes, limit: int, deadline: float) -> tup
         connection.close()
 
 
+def wait_listening(host: str, port: int, seconds: float) -> None:
+    """Wait up to seconds for host:port to accept a connection. attestation-api
+    is Type=simple, so After= does not wait for it to listen, and without this
+    the first attempt of every boot fails and backs off."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            socket.create_connection((host, port), timeout=1).close()
+            return
+        except OSError:
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.2)
+
+
 def quote(args, digest: bytes):
     """attestation-api's answer for this report data, as it gave it."""
     backend = urllib.parse.urlsplit(args.attestation_api)
+    wait_listening(backend.hostname, backend.port, BACKEND_WAIT)
     connection = http.client.HTTPConnection(backend.hostname, backend.port, timeout=args.quote_timeout)
     body = json.dumps({"report_data": base64.b64encode(digest).decode()}).encode()
     status, answer = post(connection, backend.path, body, MAX_EVIDENCE_BYTES, args.quote_timeout)

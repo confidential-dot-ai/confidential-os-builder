@@ -251,6 +251,32 @@ class PostTests(unittest.TestCase):
                 self.assertLess(elapsed, 1.9, f"post({name}) took {elapsed:.1f} s, want the 0.5 s deadline")
 
 
+class WaitListeningTests(unittest.TestCase):
+    def test_returns_once_listening(self):
+        probe = socket.create_server(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        listeners = []
+        timer = threading.Timer(0.5, lambda: listeners.append(socket.create_server(("127.0.0.1", port))))
+        timer.start()
+        start = time.monotonic()
+        fetcher.wait_listening("127.0.0.1", port, 5)
+        elapsed = time.monotonic() - start
+        timer.join()
+        for listener in listeners:
+            listener.close()
+        self.assertTrue(0.4 < elapsed < 2, f"wait_listening(listening after 0.5 s) took {elapsed:.1f} s, want about 0.5 s")
+
+    def test_gives_up_after_the_wait(self):
+        probe = socket.create_server(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+        probe.close()
+        start = time.monotonic()
+        fetcher.wait_listening("127.0.0.1", port, 0.5)
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 1.5, f"wait_listening(nothing listening, 0.5 s) took {elapsed:.1f} s")
+
+
 class StopTests(unittest.TestCase):
     def setUp(self):
         fetcher.Stop.pending = fetcher.Stop.busy = False
