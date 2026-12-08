@@ -225,5 +225,5 @@ jobs:
           open_pr "pin-watch/openssh-${latest#1:}" \
             "pin-watch/openssh" \
             "ssh: build OpenSSH ${latest} from Debian" \
-            "Automated pin-watch bump ${current} -> ${latest}. The .dsc is signed by the Debian tag2upload key and its orig tarball matches the signed upstream release. Rolls measurements of every image with the ssh profile. If the image build fails, check debian/control for new build dependencies." \
+            "Automated pin-watch bump ${current} -> ${latest}. The .dsc is signed by the Debian tag2upload key and its orig tarball matches the signed upstream release. Before merging, review the debian/ diff and changelog as described in docs/REPRODUCIBILITY.md#openssh (and .github/keys/README.md). Rolls measurements of every image with the ssh profile. If the image build fails, check debian/control for new build dependencies." \
             "$pins"

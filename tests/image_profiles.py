@@ -317,7 +317,11 @@ class SshProfileTests(unittest.TestCase):
     def test_host_keys_keep_the_types_verifiers_accept(self):
         unit = (COMMON_EXTRA / "usr/lib/systemd/system/general-purpose-ssh-host-keys.service").read_text()
         commands = [line for line in unit.splitlines() if line.startswith("ExecStart=")]
-        self.assertEqual([command.split()[1:4] for command in commands], [["-q", "-t", kind] for kind in ("rsa", "ecdsa", "ed25519")])
+        expected = [
+            f"ExecStart=/bin/sh -c '[ -f /etc/ssh/ssh_host_{kind}_key ] || exec /usr/bin/ssh-keygen -q -t {kind} -N \"\" -f /etc/ssh/ssh_host_{kind}_key'"
+            for kind in ("rsa", "ecdsa", "ed25519")
+        ]
+        self.assertEqual(commands, expected)
 
 
 class GpuModuleLatchTests(unittest.TestCase):

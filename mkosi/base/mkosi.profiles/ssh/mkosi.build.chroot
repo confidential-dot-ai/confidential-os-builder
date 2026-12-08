@@ -21,6 +21,8 @@ cd "$work/openssh"
 } > debian/changelog.confos
 mv debian/changelog.confos debian/changelog
 
+export TZ=UTC
+export LC_ALL=C.UTF-8
 export DEB_BUILD_PROFILES="pkg.openssh.nognome noudeb nocheck"
 export DEB_BUILD_OPTIONS="nocheck parallel=$(nproc)"
 dpkg-checkbuilddeps
