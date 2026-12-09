@@ -56,6 +56,8 @@ GitHub caches are **trusted build inputs**, not independently authenticated
 artifacts. Hashes detect corruption and bind input identities; they do not
 protect against a writer that replaces both cached bytes and their checksum.
 Do not restore untrusted fork-generated caches into signing/publishing jobs.
+Default-branch SNP diagnostics runs build only commits in the default branch's
+history, so they never save default-branch caches from unmerged source.
 GitHub's branch/default-branch visibility rules still apply: matching keys do
 not make sibling-branch caches universally visible. Concurrent saves can race;
 one cache wins and missing packages are fetched on the next build, not silently
