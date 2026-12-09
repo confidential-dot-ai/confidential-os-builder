@@ -1,9 +1,11 @@
 name: Apt mirror
 
 # Fills our copy of the pinned snapshot.ubuntu.com pockets (the first entry
-# of each mkosi/*/mkosi.sandbox/etc/apt/mirrors/ubuntu.list) with
-# bin/mirror-apt-snapshot. It copies the signed indices of every pinned suite
-# and every .deb in the newest package pool a main build saved, after
+# of each mkosi/*/mkosi.sandbox/etc/apt/mirrors/ubuntu.list, and of the
+# mirrors/<image>/<timestamp> lists of images built elsewhere) with
+# bin/mirror-apt-snapshot. It copies the signed indices of every pinned suite,
+# every .deb in the newest package pool a main build saved and every .deb a
+# mirrors/<image>/<timestamp>/packages file names, after
 # checking each against the signed indices. So a pin bump is copied when it
 # merges, and each trusted build fills in what it had to fetch from
 # snapshot.ubuntu.com. Pull-request runs never reach this job: workflow_run
@@ -15,6 +17,7 @@ on:
     branches: [main]
     paths:
       - mkosi/*/mkosi.sandbox/etc/apt/**
+      - mirrors/**
       - bin/mirror-apt-snapshot
       - .github/workflows/apt-mirror.yml
   workflow_run:

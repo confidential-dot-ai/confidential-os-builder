@@ -66,6 +66,12 @@ after trusted builds on main). `Signed-By:` and the InRelease hashes apply
 to both entries, so the copy cannot change what apt installs, only whether
 the download succeeds.
 
+The same mirror serves images built outside this repository: each
+`mirrors/<image>/<timestamp>/` directory holds that image's sources and
+mirror list in the same layout, plus a `packages` file listing the exact
+`.deb`s of its apt closure (`NAME:ARCH=VERSION`). The workflow copies those
+pockets and `.deb`s too, each checked against the signed indices.
+
 Two guards keep this fail-closed: `bin/lint` asserts the config shape
 (mirror-list `URIs:` lines, both list entries at the same timestamp, no
 `Mirror=`/`Snapshot=`), and confos's
