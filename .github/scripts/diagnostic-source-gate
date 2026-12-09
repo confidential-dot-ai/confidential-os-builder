@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Admits the inputs of an SNP diagnostics run. A default-branch run shares that
+# branch's cache scope and OIDC subject, so it accepts only commits in its
+# history and retained builds from default-branch dispatches that ran this gate.
+# Runs in a full-history checkout of WORKFLOW_REVISION; GH_TOKEN needs actions: read.
+
+set -euo pipefail
+
+refuse() {
+  echo "::error::diagnostic-source-gate: $*" >&2
+  exit 1
+}
+
+[[ "$SOURCE_REVISION" =~ ^[0-9a-f]{40}$ ]] ||
+  refuse "source_revision must be a full 40-character commit, got '$SOURCE_REVISION'"
+[[ -z "$ARTIFACT_RUN_ID" || "$ARTIFACT_RUN_ID" =~ ^[0-9]+$ ]] ||
+  refuse "artifact_run_id must be empty or a run ID, got '$ARTIFACT_RUN_ID'"
+[ -n "$DEFAULT_BRANCH" ] || refuse "the repository's default branch is unknown"
+
+# A run's head_branch is its short ref name, so a tag named like the default
+# branch would pass for it in the retained-build check below.
+[[ "$GITHUB_REF" == refs/heads/* ]] || refuse "dispatch from a branch, not $GITHUB_REF"
+
+# Whether the gate at a default-branch revision refused a tag named like the
+# default branch, so that revision's runs reporting it as head_branch built
+# only default-branch history.
+refuses_tags() {
+  local gate
+  gate=$(git show "$1:.github/scripts/diagnostic-source-gate" 2>/dev/null) || return 1
+  ! GITHUB_REF="refs/tags/$DEFAULT_BRANCH" ARTIFACT_RUN_ID='' bash -c "$gate" >/dev/null 2>&1
+}
+
+if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+  exit 0
+fi
+
+# Exit status 128 (unknown commit) refuses as well as 1 (not an ancestor).
+if ! git merge-base --is-ancestor "$SOURCE_REVISION" "$WORKFLOW_REVISION" 2>/dev/null; then
+  refuse "$SOURCE_REVISION is not in the history of $DEFAULT_BRANCH ($WORKFLOW_REVISION); dispatch from a branch that contains it"
+fi
+
+if [ -n "$ARTIFACT_RUN_ID" ]; then
+  origin=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN_ID")
+  # head_branch alone also matches a fork pull request from a same-named branch.
+  jq -e --arg repository "$GITHUB_REPOSITORY" --arg branch "$DEFAULT_BRANCH" \
+    '.head_repository.full_name == $repository and .event == "workflow_dispatch" and .head_branch == $branch' \
+    <<<"$origin" >/dev/null ||
+    refuse "run $ARTIFACT_RUN_ID is not a $DEFAULT_BRANCH workflow_dispatch run of $GITHUB_REPOSITORY; reuse it from a non-default branch"
+  origin_revision=$(jq -r '.head_sha // ""' <<<"$origin")
+  if ! { [[ "$origin_revision" =~ ^[0-9a-f]{40}$ ]] &&
+    git merge-base --is-ancestor "$origin_revision" "$WORKFLOW_REVISION" 2>/dev/null &&
+    refuses_tags "$origin_revision"; }; then
+    refuse "run $ARTIFACT_RUN_ID ran workflow revision '$origin_revision', which is not a gated revision in the history of $DEFAULT_BRANCH; rebuild instead"
+  fi
+fi
