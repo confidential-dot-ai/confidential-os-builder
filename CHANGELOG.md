@@ -19,7 +19,9 @@ a warning.
   sends it a quote over a fresh RSA key, checks the answer's Ed25519
   signature against the line's release keys, and pipes the unwrapped key
   into `confos-user-data unlock`, or `init` when the line has
-  `"init":true`. Without the line nothing changes. It uses python3 and the
+  `"init":true`. An optional `ca` in the line names the one certificate the
+  guest trusts for the service, for a service behind a private CA. Without
+  the line nothing changes. It uses python3 and the
   `openssl` CLI already in the image; no package is added. See
   [User-data key release](docs/USER-DATA-KEY-RELEASE.md).
   **Alters measurements** of the `general-purpose`, `general-purpose-snp`

@@ -46,7 +46,12 @@ Add one line to the `pubkey` file, after any SSH key lines and any
 
 The document is compact JSON, with exactly these fields in this order. The
 guest refuses any other encoding of the same values, so a line has one form
-and you can compute the launch binding before the launch.
+and you can compute the launch binding before the launch. A line for a
+service behind a private CA:
+
+```text
+# confos-user-data-key/v1 {"url":"https://keys.internal.example:8443/v1/release","key":"prod-db","releaseKeys":["<base64>"],"ca":"<base64 DER certificate>"}
+```
 
 - `url`: an `https` URL with a host and no user info, query or fragment, at
   most 512 bytes. It starts with `https://` in lower case; a port, when
@@ -56,9 +61,29 @@ and you can compute the launch binding before the launch.
   `[A-Za-z0-9._-]`, never `.` or `..`.
 - `releaseKeys`: 1 to 4 distinct Ed25519 public keys, each the standard
   base64, with padding, of the 32 raw bytes. More than one allows rotation.
+- `ca`: optional. The standard base64, with padding, of exactly one DER
+  X.509 certificate of at most 2048 bytes, with no trailing bytes. With it,
+  the guest trusts only this certificate for the connection to `url`, not
+  the system CA store. It is a trust anchor and partial chains are allowed,
+  so it may be a root, an intermediate or the server's own certificate. The
+  host name or IP address in `url` is still checked against the server's
+  certificate, and expiry is checked when the guest connects, not when it
+  reads the line. Without `ca`, the guest uses the system CA store.
 - `init`: optional. When present it is `true`, and it lets the guest format
   an `uninitialised` disk with the released key. Without it the guest only
   unlocks.
+
+`ca` costs no trust: it is in the measured line, and it is not what
+protects the key (see the threat model). It lets you run the service behind
+a private CA without building your own image. To make the value from a PEM
+certificate:
+
+```sh
+openssl x509 -in CA_CERTIFICATE.pem -outform DER | base64 -w0
+```
+
+`CA_CERTIFICATE.pem` is the certificate the guest should trust: your CA, an
+intermediate, or the service's own certificate.
 
 sshd reads the line as a comment. Lines end with LF only: a CR stays part of
 the line, so a line ending in CRLF is invalid. The guest refuses the file,
@@ -87,7 +112,8 @@ SubjectPublicKeyInfo of the RSA key. It then sends `POST <url>` with
 ```
 
 `attestation` is attestation-api's answer as it gave it, the same object the
-attest port relays. There is no server nonce: a replayed request only yields
+attest port relays. It carries CPU evidence only, also on a GPU image: the
+guest never asks for GPU evidence, so a service must not require it. There is no server nonce: a replayed request only yields
 a key wrapped to a private key that exists in one guest's memory.
 
 ### Answer
@@ -154,10 +180,17 @@ disk.
   can still unlock by hand over SSH; `confos-user-data` holds a lock, so the
   two never run at once. It waits a few rounds for a disk that is `absent` or
   a status that fails, then gives up until the next boot.
+- It never acts on a disk that is `open`, mapped but not mounted, as during
+  a manual unlock. If the disk stays `open` for five rounds, which a failed
+  command can cause, it logs that and exits. To recover, run
+  `confos-user-data lock`, then unlock by hand or run
+  `systemctl restart general-purpose-user-data-key`.
 - A stop waits for a running `confos-user-data` to finish, so a shutdown
   never interrupts `init` mid-format.
-- HTTPS uses the system CA store, a 30 s timeout for the whole exchange, no
-  redirects and no proxy.
+- HTTPS uses the line's `ca` or else the system CA store, a 30 s timeout
+  for the whole exchange, no redirects and no proxy.
+- The unit allows only `AF_UNIX`, `AF_INET` and `AF_INET6` sockets, for
+  `systemctl`, the service and attestation-api.
 - The RSA private key and the files `openssl` reads live in a 0700 directory
   on `/run`, which is RAM, removed after each attempt and at the next start
   if the fetcher was killed. The disk key goes to
@@ -167,5 +200,6 @@ disk.
   manual unlock. With an [OCI workload](GENERAL-PURPOSE.md#oci-workloads),
   Docker stays on scratch and the disk is mounted at `/var/lib/user-data`.
 
-The quote carries CPU evidence only; the fetcher does not ask for GPU
-evidence.
+SSH can come up before attestation-api answers. A verifier that fetches the
+SSH host keys from the attest port right after boot retries for a few
+seconds; the fetcher waits for attestation-api by itself.

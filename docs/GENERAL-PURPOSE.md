@@ -133,7 +133,8 @@ SSH listens on guest port 22; the operator supplies a Service or public port
 forward. There is no host-root handover or serial-root autologin. Host keys
 regenerate with the ephemeral `/etc` overlay at every boot; fetch them with a
 quote from the attest port and verify them again after a restart or a
-replacement. Docker's bridge MTU defaults to 1420 for the tested KubeVirt
+replacement. sshd can accept connections before attestation-api answers, so
+retry the attest port for a few seconds after boot. Docker's bridge MTU defaults to 1420 for the tested KubeVirt
 network; lower it if the actual underlay requires that.
 
 ## Persistent user-data
@@ -220,6 +221,16 @@ with the key wrapped to a key only this guest holds and signed by a release
 key the line names. The guest pipes the key into `confos-user-data unlock`,
 or `init` for a blank disk when the line has `"init":true`. It retries while
 the service is down or refuses, and a manual unlock over SSH keeps working.
+It sends CPU evidence only, also on `general-purpose-gpu`.
+
+If the service's certificate does not chain to a public CA, put your CA
+certificate in the line as `ca`, the base64 of its DER form; the guest then
+trusts only that certificate for the service:
+
+```text
+# confos-user-data-key/v1 {"url":"https://keys.internal.example:8443/v1/release","key":"prod-db","releaseKeys":["<base64>"],"ca":"<base64 DER certificate>"}
+```
+
 [User-data key release](USER-DATA-KEY-RELEASE.md) defines the line and the
 exchange, and what the service must check.
 
