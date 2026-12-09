@@ -4,10 +4,11 @@
 The launch-bound `pubkey` file (staged at /run/confai/operator-pubkey and
 measured into TDX RTMR[3] or SNP HOST_DATA) may hold one line
 
-    # confos-user-data-key/v1 {"url":"https://...","key":"<name>","releaseKeys":["<base64>"],"init":true}
+    # confos-user-data-key/v1 {"url":"https://...","key":"<name>","releaseKeys":["<base64>"],"ca":"<base64>","init":true}
 
 With it, this asks attestation-api for a quote over a fresh RSA-3072 public
-key, sends both to the url, checks that a release key from the line signed the
+key, sends both to the url (trusting only the line's "ca" certificate when it
+has one), checks that a release key from the line signed the
 answer, unwraps the disk key and pipes it into `confos-user-data unlock`, or
 `init` for a blank disk when the line says "init":true. It retries with
 backoff until the disk is unlocked, by this or by a tenant over SSH.
@@ -50,6 +51,7 @@ KEY_NAME = re.compile(r"[A-Za-z0-9._-]{1,128}")
 URL_CHARS = re.compile(r"[A-Za-z0-9._~:/\[\]@!$'()*+,;=%-]+")
 MAX_URL_BYTES = 512
 MAX_RELEASE_KEYS = 4
+MAX_CA_BYTES = 2048
 ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 RSA_BITS = 3072
 MIN_DISK_KEY_BYTES = 32
@@ -87,7 +89,7 @@ def parse_document(document: str) -> dict:
         raise Invalid(f"the line is not JSON: {type(err).__name__}") from None
     if not isinstance(spec, dict):
         raise Invalid("the line is not a JSON object")
-    unknown = sorted(set(spec) - {"url", "key", "releaseKeys", "init"})
+    unknown = sorted(set(spec) - {"url", "key", "releaseKeys", "ca", "init"})
     if unknown:
         raise Invalid(f"unknown field {printable(unknown[0])}")
     url, name, release_keys = spec.get("url"), spec.get("key"), spec.get("releaseKeys")
@@ -118,15 +120,66 @@ def parse_document(document: str) -> dict:
         if len(raw) != 32 or base64.b64encode(raw).decode() != encoded:
             raise Invalid("each release key must be the standard base64 of a 32-byte Ed25519 key")
         raw_keys.append(raw)
+    ca = certificate(spec["ca"]) if "ca" in spec else None
     init = spec.get("init", False)
     if "init" in spec and init is not True:
         raise Invalid("init is true when present")
     canonical = {"url": url, "key": name, "releaseKeys": release_keys}
+    if ca is not None:
+        canonical["ca"] = spec["ca"]
     if init:
         canonical["init"] = True
     if json.dumps(canonical, separators=(",", ":")) != document:
-        raise Invalid("the line is not compact JSON with url, key, releaseKeys and init in that order")
-    return {"url": url, "key": name, "release_keys": raw_keys, "init": init}
+        raise Invalid("the line is not compact JSON with url, key, releaseKeys, ca and init in that order")
+    return {"url": url, "key": name, "release_keys": raw_keys, "ca": ca, "init": init}
+
+
+def certificate(encoded) -> bytes:
+    """The DER bytes of the line's ca: exactly one X.509 certificate."""
+    try:
+        der = base64.b64decode(encoded, validate=True) if isinstance(encoded, str) else b""
+    except ValueError:
+        der = b""
+    if not der or len(der) > MAX_CA_BYTES or base64.b64encode(der).decode() != encoded:
+        raise Invalid(f"ca must be the standard base64 of a DER certificate of at most {MAX_CA_BYTES} bytes")
+    # OpenSSL reads concatenated certificates and skips repeats, so check
+    # that the outer SEQUENCE spans the bytes exactly.
+    if der_length(der) != len(der):
+        raise Invalid("ca must be exactly one DER certificate with no trailing bytes")
+    store = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    try:
+        store.load_verify_locations(cadata=der)
+    except ssl.SSLError:
+        raise Invalid("ca is not an X.509 certificate") from None
+    if store.cert_store_stats()["x509"] != 1:
+        raise Invalid("ca is not an X.509 certificate")
+    return der
+
+
+def der_length(der: bytes) -> int:
+    """The total length of the DER SEQUENCE at the start of der, or -1."""
+    if len(der) < 2 or der[0] != 0x30:
+        return -1
+    if der[1] < 0x80:
+        return 2 + der[1]
+    size = der[1] & 0x7F
+    body = der[2:2 + size]
+    # Definite, minimal long form only, as DER requires.
+    if not 1 <= size <= 2 or len(body) != size or body[0] == 0 or (size == 1 and body[0] < 0x80):
+        return -1
+    return 2 + size + int.from_bytes(body, "big")
+
+
+def tls_context(ca: bytes | None) -> ssl.SSLContext:
+    """The system CA store, or only the line's certificate. Partial chains let
+    the certificate be an intermediate or the server's own; the host name is
+    still checked."""
+    if ca is None:
+        return ssl.create_default_context()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cadata=ca)
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    return context
 
 
 def launch_line(text: str) -> dict | None:
@@ -268,10 +321,9 @@ def release(args, line: dict, workdir: str) -> bytearray:
         "attestation": evidence,
     }, separators=(",", ":")).encode()
     url = urllib.parse.urlsplit(line["url"])
-    # The system CA store, and http.client rather than urllib: no proxy
-    # variables and no redirects.
+    # http.client rather than urllib: no proxy variables and no redirects.
     connection = http.client.HTTPSConnection(url.hostname, url.port, timeout=args.timeout,
-                                             context=ssl.create_default_context())
+                                             context=tls_context(line["ca"]))
     status, answer = post(connection, url.path or "/", body, MAX_ANSWER_BYTES, args.timeout)
     if len(answer) > MAX_ANSWER_BYTES:
         raise Unavailable(f"the key-release service answered more than {MAX_ANSWER_BYTES} bytes")

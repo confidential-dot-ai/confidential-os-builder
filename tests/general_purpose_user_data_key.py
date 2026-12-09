@@ -5,6 +5,7 @@ against the golden vectors of confos-user-data-key/v1."""
 import argparse
 import base64
 import contextlib
+import hashlib
 import http.client
 import importlib.machinery
 import importlib.util
@@ -14,6 +15,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -30,6 +32,8 @@ VECTORS = json.loads((ROOT / "tests/fixtures/user-data-key/vectors.json").read_t
 URL = "https://keys.example.com/v1/release"
 KEY = VECTORS["releaseKey"]
 OTHER_KEY = base64.b64encode(bytes(range(32))).decode()
+WITH_CA = VECTORS["withCA"]
+CA = base64.b64decode(WITH_CA["caCertificate"])
 
 
 def load():
@@ -49,11 +53,43 @@ def line(document):
 
 
 class LineTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # A valid certificate that only the size limit refuses.
+        cls.big_certificate = None
+        if not shutil.which("openssl"):
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            names = ",".join(f"DNS:host{i}.example.com" for i in range(120))
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                            "-nodes", "-subj", "/CN=big", "-days", "1", "-addext", f"subjectAltName={names}",
+                            "-keyout", f"{tmp}/key", "-outform", "DER", "-out", f"{tmp}/cert"],
+                           check=True, capture_output=True)
+            cls.big_certificate = Path(f"{tmp}/cert").read_bytes()
+        assert len(cls.big_certificate) > 2048, len(cls.big_certificate)
+
     def test_vector_line(self):
         got = fetcher.launch_line(base64.b64decode(VECTORS["pubkeyFile"]).decode())
-        want = {"url": URL, "key": "prod-db", "release_keys": [base64.b64decode(KEY)], "init": True}
+        want = {"url": URL, "key": "prod-db", "release_keys": [base64.b64decode(KEY)], "ca": None, "init": True}
         self.assertEqual(got, want, f"launch_line(vector pubkeyFile) = {got}, want {want}")
         self.assertEqual(line(VECTORS["document"]), VECTORS["line"])
+
+    def test_vector_line_with_ca(self):
+        pubkey = base64.b64decode(WITH_CA["pubkeyFile"])
+        got = fetcher.launch_line(pubkey.decode())
+        want = {"url": "https://keys.internal.example:8443/v1/release", "key": "prod-db",
+                "release_keys": [base64.b64decode(KEY)], "ca": CA, "init": False}
+        self.assertEqual(got, want, f"launch_line(withCA pubkeyFile) = {got}, want {want}")
+        self.assertEqual(line(WITH_CA["document"]), WITH_CA["line"])
+        self.assertEqual(hashlib.sha256(CA).hexdigest(), WITH_CA["caCertificateSHA256"])
+        digests = {
+            "pubkeyFileSHA256": hashlib.sha256(pubkey).hexdigest(),
+            "pubkeyFileSHA384": hashlib.sha384(pubkey).hexdigest(),
+            "tdxRTMR3": hashlib.sha384(bytes(48) + hashlib.sha384(pubkey).digest()).hexdigest(),
+            "snpHostData": hashlib.sha256(pubkey).hexdigest(),
+        }
+        for name, got in digests.items():
+            self.assertEqual(got, WITH_CA[name], f"{name}(withCA pubkeyFile) = {got}, want {WITH_CA[name]}")
 
     def test_accepts(self):
         cases = {
@@ -123,6 +159,62 @@ class LineTests(unittest.TestCase):
             with self.subTest(name):
                 with self.assertRaises(fetcher.Invalid, msg=f"parse_document({refused[:200]!r}) = accepted, want Invalid"):
                     fetcher.parse_document(refused)
+
+    def test_ca(self):
+        def document(ca, after_init=False):
+            fields = '"url":"' + URL + '","key":"prod-db","releaseKeys":["' + KEY + '"]'
+            ca = json.dumps(ca)
+            return "{" + fields + (f',"init":true,"ca":{ca}}}' if after_init else f',"ca":{ca},"init":true}}')
+
+        encoded = WITH_CA["caCertificate"]
+        # 442 bytes encode with "==", so the last character before it carries
+        # four padding bits; setting one is a second spelling of the same bytes.
+        padded = base64.b64encode(CA + b"\0").decode()
+        loose_bits = padded[:-3] + chr(ord(padded[-3]) + 1) + "=="
+        self.assertEqual(base64.b64decode(loose_bits), CA + b"\0")
+        spki = base64.b64encode(base64.b64decode(VECTORS["ephemeralPublicKey"])).decode()
+        cases = {
+            "url-safe alphabet": (encoded.replace("+", "-").replace("/", "_"), "standard base64"),
+            "line break": (encoded[:64] + "\n" + encoded[64:], "standard base64"),
+            "unpadded": (padded.rstrip("="), "standard base64"),
+            "padding bits set": (loose_bits, "standard base64"),
+            "empty": ("", "standard base64"),
+            "not a string": (1, "standard base64"),
+            "null": (None, "standard base64"),
+            "two certificates": (base64.b64encode(CA + CA).decode(), "exactly one"),
+            "trailing byte": (padded, "exactly one"),
+            "truncated": (base64.b64encode(CA[:-1]).decode(), "exactly one"),
+            "long-form length not minimal": (base64.b64encode(b"\x30\x81\x01\x00").decode(), "exactly one"),
+            "public key, not a certificate": (spki, "not an X.509 certificate"),
+            "empty sequence": (base64.b64encode(b"\x30\x00").decode(), "not an X.509 certificate"),
+            "over 2048 bytes": (base64.b64encode(b"\x30\x82\x08\x00" + bytes(2048)).decode(), "at most 2048"),
+        }
+        if self.big_certificate:
+            cases["valid certificate over 2048 bytes"] = (base64.b64encode(self.big_certificate).decode(), "at most 2048")
+        for name, (ca, want) in cases.items():
+            with self.subTest(name):
+                refused = document(ca)
+                with self.assertRaises(fetcher.Invalid, msg=f"parse_document(ca {name}) = accepted, want Invalid") as caught:
+                    fetcher.parse_document(refused)
+                self.assertIn(want, str(caught.exception), f"parse_document(ca {name}) = {caught.exception}, want {want!r}")
+        with self.assertRaises(fetcher.Invalid, msg="parse_document(ca after init) = accepted, want Invalid"):
+            fetcher.parse_document(document(encoded, after_init=True))
+        before_keys = '{"url":"' + URL + '","key":"prod-db","ca":"' + encoded + '","releaseKeys":["' + KEY + '"]}'
+        with self.assertRaises(fetcher.Invalid, msg="parse_document(ca before releaseKeys) = accepted, want Invalid"):
+            fetcher.parse_document(before_keys)
+        got = fetcher.parse_document(document(encoded))
+        self.assertEqual((got["ca"], got["init"]), (CA, True), f"parse_document(ca and init) = {got}")
+
+    def test_tls_context(self):
+        system = fetcher.tls_context(None)
+        self.assertEqual(system.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(system.check_hostname)
+        pinned = fetcher.tls_context(CA)
+        stats = pinned.cert_store_stats()
+        self.assertEqual(stats["x509"], 1, f"tls_context(ca).cert_store_stats() = {stats}, want only the ca")
+        self.assertEqual(pinned.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(pinned.check_hostname)
+        self.assertTrue(pinned.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN)
 
     def test_lines_in_the_file(self):
         ssh = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN3rqB042NenyM+fGqjpQ19oA+lo1FMJ+R4K9hwwfyw/ alice@example.com"
@@ -412,7 +504,7 @@ class ReleaseTests(unittest.TestCase):
         subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", cls.signer], check=True)
         der = subprocess.run(["openssl", "pkey", "-in", cls.signer, "-pubout", "-outform", "DER"],
                              check=True, capture_output=True).stdout
-        cls.line = {"url": URL, "key": "prod-db", "release_keys": [der[-32:]], "init": False}
+        cls.line = {"url": URL, "key": "prod-db", "release_keys": [der[-32:]], "ca": None, "init": False}
 
     @classmethod
     def tearDownClass(cls):
