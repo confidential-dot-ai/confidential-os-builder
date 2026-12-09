@@ -75,7 +75,7 @@ pub fn compute_rtmr2_direct_kernel(cmdline: &str) -> Vec<u8> {
 ///
 /// Accepts `sha256:<hex>` or `<repo>[:tag]@sha256:<hex>`, and **rejects a bare
 /// tag** (no `@sha256:` digest) — a tag is not content-bound, so the caller
-/// fails closed on an unpinned image. The guest-side hook applies the same rule.
+/// fails closed on an unpinned image.
 pub fn canonical_image_digest(reference: &str) -> Result<String> {
     // The content id is the part after '@'; a tag-only ref has no '@'.
     let digest = reference
@@ -95,11 +95,11 @@ pub fn canonical_image_digest(reference: &str) -> Result<String> {
 /// in container creation order.
 ///
 /// Each workload container extends one event, `SHA384("sha256:" + hex)`, and
-/// `RTMR[3] = extend(0, ev1, ev2, …)`. The guest-side createContainer hook
-/// (baked into the dm-verity rootfs) extends RTMR[3] with the identical
-/// encoding before the workload process starts, so a relying party recomputes
-/// this and checks it against an allowlist. Inputs must already be canonical
-/// (see [`canonical_image_digest`]).
+/// `RTMR[3] = extend(0, ev1, ev2, …)`. Nothing in this repository performs
+/// this extend in a guest: the value identifies the workload only if the
+/// pinned guest image runs a measured extender before the workload and no
+/// other guest code can write RTMR[3]. Inputs must already be canonical (see
+/// [`canonical_image_digest`]).
 pub fn compute_rtmr3_workloads(canonical_digests: &[String]) -> Vec<u8> {
     let log: Vec<Vec<u8>> = canonical_digests
         .iter()
@@ -499,8 +499,8 @@ mod tests {
 
     #[test]
     fn test_rtmr3_workloads_golden() {
-        // Pins the RTMR[3] workload-measurement convention shared with the
-        // guest hook: event = SHA384("sha256:"+hex); RTMR3 = extend(0, event…).
+        // Pins the RTMR[3] workload-measurement encoding:
+        // event = SHA384("sha256:"+hex); RTMR3 = extend(0, event…).
         let d = canonical_image_digest(
             "docker.io/library/busybox@sha256:9532d8c39891ca2ecde4d30d7710e01fb739c87a8b9299685c63704296b16028",
         )
