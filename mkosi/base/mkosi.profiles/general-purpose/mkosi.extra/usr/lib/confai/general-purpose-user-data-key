@@ -61,6 +61,9 @@ MAX_EVIDENCE_BYTES = 2 * 1024 * 1024
 MAX_REASON_BYTES = 256
 # Rounds the fetcher waits for an absent disk or a failing status.
 MAX_WAITS = 5
+# Rounds the fetcher waits for a disk that is open but not mounted. A manual
+# unlock passes through that state for seconds; a failed one can stay in it.
+MAX_OPEN_WAITS = 5
 # Seconds to wait for attestation-api to listen at boot.
 BACKEND_WAIT = 30
 
@@ -444,11 +447,12 @@ def run(args) -> int:
     for stale in glob.glob(os.path.join(args.run_dir, "user-data-key.*")):
         shutil.rmtree(stale, ignore_errors=True)
     delay = args.initial_backoff
-    waits = 0
+    waits = open_waits = 0
     while True:
         state = disk_state(args)
         waiting = state == "absent" or state.startswith("unknown")
         waits = waits + 1 if waiting else 0
+        open_waits = open_waits + 1 if state == "open" else 0
         if state == "unlocked":
             log("user-data is unlocked")
             return 0
@@ -458,9 +462,13 @@ def run(args) -> int:
         elif state == "uninitialised" and line["init"]:
             command = "init"
         elif state == "open":
-            # Mapped but not mounted, as in the middle of a manual unlock;
-            # `confos-user-data lock` also closes a mapping a failed command left.
-            pass
+            # Mapped but not mounted, as in the middle of a manual unlock.
+            # Never lock it here: that would break the unlock in progress.
+            if open_waits > MAX_OPEN_WAITS:
+                log("user-data is still open but not mounted; giving up. To recover, run "
+                    "`confos-user-data lock`, then unlock by hand or restart general-purpose-user-data-key")
+                return 0
+            log("user-data is open but not mounted; waiting")
         elif waiting:
             # The disk may show up late, and status may fail once.
             if waits > MAX_WAITS:

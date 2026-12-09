@@ -444,8 +444,10 @@ class RunTests(unittest.TestCase):
         (self.dir / "confos-user-data.states").write_text("\n".join(states) + "\n")
         args = argparse.Namespace(pubkey=str(self.dir / "pubkey"), confos_user_data=str(self.tool),
                                   run_dir=str(self.dir), initial_backoff=0.001, max_backoff=0.001)
-        with contextlib.redirect_stderr(io.StringIO()):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
             code = fetcher.run(args)
+        self.log = stderr.getvalue()
         calls = self.dir / "confos-user-data.calls"
         return code, calls.read_text().split("\n")[:-1] if calls.exists() else []
 
@@ -462,14 +464,18 @@ class RunTests(unittest.TestCase):
                 self.assertEqual(got, (0, []), f"run({name}) = {got}, want (0, []): refused, nothing run")
 
     def test_states(self):
-        n = fetcher.MAX_WAITS
+        n, m = fetcher.MAX_WAITS, fetcher.MAX_OPEN_WAITS
         cases = {
             "unlocked": (["unlocked"], ["status"], []),
             "locked, then unlocked by hand": (["locked", "locked", "unlocked"], ["status"] * 3, ["unlock", "unlock"]),
             "blank, init": (["uninitialised", "unlocked"], ["status"] * 2, ["init"]),
             "foreign": (["foreign"], ["status"], []),
             # A manual unlock is between open and mount: wait, run nothing.
-            "open, then unlocked": (["open", "open", "open", "unlocked"], ["status"] * 4, []),
+            "open, then unlocked": (["open"] * m + ["unlocked"], ["status"] * (m + 1), []),
+            # Left open by a failed command: give up, never lock it.
+            "open for good": (["open"], ["status"] * (m + 1), []),
+            "open waits reset": (["open"] * m + ["locked"] + ["open"] * m + ["unlocked"],
+                                 ["status"] * (2 * m + 2), ["unlock"]),
             "disk shows up late": (["absent", "fail", "locked", "unlocked"], ["status"] * 4, ["unlock"]),
             "disk never shows up": (["absent"], ["status"] * (n + 1), []),
             "status keeps failing": (["fail"], ["status"] * (n + 1), []),
@@ -484,6 +490,11 @@ class RunTests(unittest.TestCase):
                 self.assertEqual(got, (0, want_calls), f"run({states}) = {got}, want {(0, want_calls)}")
                 self.assertEqual(self.attempts, want_attempts,
                                  f"run({states}) attempts = {self.attempts}, want {want_attempts}")
+
+    def test_open_for_good_says_how_to_recover(self):
+        self.run_fetcher(VECTORS["line"].encode() + b"\n", ["open"])
+        self.assertIn("still open but not mounted; giving up", self.log)
+        self.assertIn("confos-user-data lock", self.log)
 
     def test_stale_attempt_directories_are_removed(self):
         stale = self.dir / "user-data-key.abc"
