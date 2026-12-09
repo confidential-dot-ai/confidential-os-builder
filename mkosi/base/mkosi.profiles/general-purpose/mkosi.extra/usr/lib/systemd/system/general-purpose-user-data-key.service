@@ -23,6 +23,11 @@ TimeoutStopSec=infinity
 # No mount namespace (ProtectSystem=, PrivateTmp= and the like): the disk it
 # mounts must be visible to the rest of the guest.
 NoNewPrivileges=yes
+# HTTPS to the service and loopback to attestation-api; AF_UNIX for
+# systemctl, which confos-user-data runs to start the container runtime.
+# Name lookups work without netlink. The runtime itself is started by PID 1
+# and does not inherit this.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 [Install]
 WantedBy=multi-user.target
