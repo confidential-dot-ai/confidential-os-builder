@@ -15,6 +15,10 @@ a warning.
 - `tdx-measure extract-platform` fails on a CCEL boot variable whose name
   is not `BootOrder` or `Boot####` (upper-case hex), instead of using that
   name as a file name under `boot-vars/`.
+- Update the Rust dependencies in all three lockfiles to their latest
+  semver-compatible versions. `serde_json` 1.0.157 fixes RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659, and the yanked `pin-project-lite`
+  0.2.17 becomes 0.2.19.
 
 ### Changed
 - Bump the shared guest kernel from Linux 6.18.65 to 6.18.67 for the base,
