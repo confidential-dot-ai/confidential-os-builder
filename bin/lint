@@ -7,6 +7,17 @@ cargo fmt --all
 cargo clippy --all-targets "$@" -- -D warnings
 set +x
 
+# CI compiles only the root package and its path dependencies; a crate
+# outside that set is never built.
+for manifest in crates/*/Cargo.toml; do
+    [ -e "$manifest" ] || continue
+    crate=$(basename "$(dirname "$manifest")")
+    if ! grep -qF "path = \"crates/$crate\"" Cargo.toml; then
+        echo "bin/lint: crates/$crate is not a path dependency of the root Cargo.toml, so CI never builds it; wire it in or delete it" >&2
+        exit 1
+    fi
+done
+
 # The c8s profile's lint checks (fragment supersets, NRI floor template,
 # nested pod CIDRs) moved with the profile to the c8s repo's
 # node-guest-image lint (c8s#264).
