@@ -188,7 +188,8 @@ disk.
 - A stop waits for a running `confos-user-data` to finish, so a shutdown
   never interrupts `init` mid-format.
 - HTTPS uses the line's `ca` or else the system CA store, a 30 s timeout
-  for the whole exchange, no redirects and no proxy.
+  for the whole exchange, no redirects and no proxy. Each address of the
+  host gets 10 s to connect, so a dead address leaves time for the next.
 - The unit allows only `AF_UNIX`, `AF_INET` and `AF_INET6` sockets, for
   `systemctl`, the service and attestation-api.
 - The RSA private key and the files `openssl` reads live in a 0700 directory

@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 ROOT = Path(__file__).resolve().parents[1]
 EXTRA = ROOT / "mkosi/base/mkosi.profiles/general-purpose/mkosi.extra"
@@ -326,7 +327,7 @@ class PostTests(unittest.TestCase):
 
         class SlowConnect(http.client.HTTPConnection):
             def connect(self):
-                time.sleep(1)
+                time.sleep(3)
                 super().connect()
 
         cases = {
@@ -340,7 +341,22 @@ class PostTests(unittest.TestCase):
                 with self.assertRaises(fetcher.Unavailable, msg=f"post({name}) = an answer, want Unavailable"):
                     fetcher.post(connection, "/", b"{}", 1 << 16, 0.5)
                 elapsed = time.monotonic() - start
-                self.assertLess(elapsed, 1.9, f"post({name}) took {elapsed:.1f} s, want the 0.5 s deadline")
+                self.assertLess(elapsed, 1, f"post({name}) took {elapsed:.1f} s, want the 0.5 s deadline")
+
+    def test_later_address_answers(self):
+        def prompt(connection):
+            connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+
+        create_connection = socket.create_connection
+
+        def first_address_drops_syns(address, timeout, *args, **kwargs):
+            time.sleep(timeout)
+            return create_connection(address, timeout, *args, **kwargs)
+
+        with unittest.mock.patch("socket.create_connection", first_address_drops_syns):
+            connection = http.client.HTTPConnection("127.0.0.1", serve_once(prompt), timeout=1.5)
+            got = fetcher.post(connection, "/", b"{}", 1 << 16, 1.5)
+        self.assertEqual(got, (200, b"{}"), "post(first address drops SYNs) = an error, want the second's answer")
 
 
 class WaitListeningTests(unittest.TestCase):

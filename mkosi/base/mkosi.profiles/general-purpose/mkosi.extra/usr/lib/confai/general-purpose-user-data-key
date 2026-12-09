@@ -234,43 +234,46 @@ def verify(release_keys: list[bytes], message: bytes, signature: bytes, workdir:
 
 
 def post(connection, path: str, body: bytes, limit: int, deadline: float) -> tuple[int, bytes]:
-    """POST a JSON body; the status and at most limit+1 bytes of the answer.
-    The socket timeout bounds each read; the deadline bounds the exchange."""
+    """POST a JSON body within deadline seconds; the status and at most
+    limit+1 bytes of the answer. Each address of the host gets a third of
+    the deadline to connect, so a later address can still answer."""
+    connection.timeout = deadline / 3
     expired = threading.Event()
+    done = threading.Event()
+    outcome = {}
     # Our own reference: http.client drops connection.sock once a response
     # without keep-alive starts, while that response still reads from it.
     sockets = []
 
-    def expire():
+    # A thread, because nothing interrupts DNS, connect or the TLS handshake.
+    # One left behind ends within its socket timeouts.
+    def exchange():
+        try:
+            connection.connect()
+            sockets.append(connection.sock)
+            if expired.is_set():
+                return
+            connection.sock.settimeout(deadline)
+            connection.request("POST", path, body, {"Content-Type": "application/json"})
+            response = connection.getresponse()
+            outcome["answer"] = response.status, response.read(limit + 1)
+        except Exception as err:
+            outcome["error"] = err
+        finally:
+            connection.close()
+            done.set()
+
+    threading.Thread(target=exchange, daemon=True).start()
+    if not done.wait(deadline):
         expired.set()
         for sock in sockets:
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
-
-    timer = threading.Timer(deadline, expire)
-    timer.daemon = True
-    timer.start()
-    try:
-        connection.connect()
-        sockets.append(connection.sock)
-        # The timer may have fired during DNS, connect or the TLS handshake,
-        # before there was a socket to shut down.
-        if expired.is_set():
-            raise TimeoutError
-        connection.request("POST", path, body, {"Content-Type": "application/json"})
-        response = connection.getresponse()
-        answer = response.read(limit + 1)
-        # A shut-down socket reads as the end of a body without a length.
-        if expired.is_set():
-            raise TimeoutError
-        return response.status, answer
-    except (OSError, http.client.HTTPException) as err:
-        if expired.is_set():
-            raise Unavailable(f"no answer from {connection.host} within {deadline:g} s") from None
-        raise Unavailable(f"{connection.host}: {type(err).__name__}: {err}") from None
-    finally:
-        timer.cancel()
-        connection.close()
+        raise Unavailable(f"no answer from {connection.host} within {deadline:g} s")
+    if "error" in outcome:
+        err = outcome["error"]
+        raise Unavailable(f"{connection.host}: {type(err).__name__}: {err}")
+    return outcome["answer"]
 
 
 def wait_listening(host: str, port: int, seconds: float) -> None:
@@ -292,7 +295,7 @@ def quote(args, digest: bytes):
     """attestation-api's answer for this report data, as it gave it."""
     backend = urllib.parse.urlsplit(args.attestation_api)
     wait_listening(backend.hostname, backend.port, BACKEND_WAIT)
-    connection = http.client.HTTPConnection(backend.hostname, backend.port, timeout=args.quote_timeout)
+    connection = http.client.HTTPConnection(backend.hostname, backend.port)
     body = json.dumps({"report_data": base64.b64encode(digest).decode()}).encode()
     status, answer = post(connection, backend.path, body, MAX_EVIDENCE_BYTES, args.quote_timeout)
     if status != 200 or len(answer) > MAX_EVIDENCE_BYTES:
@@ -325,8 +328,7 @@ def release(args, line: dict, workdir: str) -> bytearray:
     }, separators=(",", ":")).encode()
     url = urllib.parse.urlsplit(line["url"])
     # http.client rather than urllib: no proxy variables and no redirects.
-    connection = http.client.HTTPSConnection(url.hostname, url.port, timeout=args.timeout,
-                                             context=tls_context(line["ca"]))
+    connection = http.client.HTTPSConnection(url.hostname, url.port, context=tls_context(line["ca"]))
     status, answer = post(connection, url.path or "/", body, MAX_ANSWER_BYTES, args.timeout)
     if len(answer) > MAX_ANSWER_BYTES:
         raise Unavailable(f"the key-release service answered more than {MAX_ANSWER_BYTES} bytes")
