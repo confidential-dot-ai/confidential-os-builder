@@ -5,15 +5,20 @@ and a stand-in key-release service, around a real LUKS2 device.
 This reuses general_purpose_user_data.py's container and disk set-up. The
 image adds openssl, a test CA in the system store, a TLS certificate for
 localhost and the service's Ed25519 release key, all made when the image is
-built. The stand-in service implements confos-user-data-key/v1 with the
-openssl CLI and answers as /broker/mode says.
+built. The test makes a private CA, an intermediate and a leaf for localhost
+that the system store does not hold; the service serves that chain on 8444.
+The stand-in service implements confos-user-data-key/v1 with the openssl CLI
+and answers as /broker/mode says.
 """
 
 import base64
 import hashlib
+import io
+import json
 from pathlib import Path
 import shutil
 import sys
+import tarfile
 import time
 import unittest
 
@@ -37,7 +42,55 @@ RUN mkdir /broker && cd /broker \\
  && openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out other-rsa.pem
 """
 URL = "https://localhost:8443/v1/release"
+PRIVATE_URL = "https://localhost:8444/v1/release"
 DISK_READY = "/run/test-disk-attached"
+
+# root -> intermediate -> leaf for localhost, and an unrelated root; DER
+# copies of each for the line's ca.
+PRIVATE_PKI = r"""set -e
+mkdir /pki && cd /pki
+cat > ext <<EOF
+[ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+[leaf]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature
+extendedKeyUsage = serverAuth
+subjectAltName = DNS:localhost
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+EOF
+key() { openssl genpkey -algorithm ec -pkeyopt ec_paramgen_curve:P-256 -out "$1.key"; }
+root() { key "$1" && openssl req -x509 -new -key "$1.key" -subj "/CN=$1" -days 3650 -out "$1.pem"; }
+issue() {
+    key "$1" && openssl req -new -key "$1.key" -subj "/CN=$1" -out "$1.csr"
+    openssl x509 -req -in "$1.csr" -CA "$2.pem" -CAkey "$2.key" -days 3650 -extfile ext -extensions "$3" -out "$1.pem"
+}
+root root 2>/dev/null
+root other-root 2>/dev/null
+issue intermediate root ca 2>/dev/null
+issue leaf intermediate leaf 2>/dev/null
+cat leaf.pem intermediate.pem > chain.pem
+for name in root other-root intermediate leaf; do openssl x509 -in "$name.pem" -outform DER -out "$name.der"; done
+tar -c -f - chain.pem leaf.key root.der other-root.der intermediate.der leaf.der
+"""
+
+# What the fetcher's unit lets its processes do, seen from ExecStartPre.
+FAMILY_PROBE = r'''#!/usr/bin/env python3
+import json, socket
+result = {}
+try:
+    socket.socket(socket.AF_NETLINK, socket.SOCK_RAW).close()
+    result["netlink"] = "allowed"
+except OSError as err:
+    result["netlink"] = err.strerror
+result["localhost"] = sorted({info[0].name for info in socket.getaddrinfo("localhost", 8443, type=socket.SOCK_STREAM)})
+with open("/run/family-probe", "w") as f:
+    json.dump(result, f)
+'''
 
 ATTESTATION_API = r'''#!/usr/bin/env python3
 # Echoes the report data back as the "evidence".
@@ -56,7 +109,7 @@ http.server.ThreadingHTTPServer(("127.0.0.1", 8401), Handler).serve_forever()
 '''
 
 BROKER = r'''#!/usr/bin/env python3
-import base64, hashlib, http.server, json, os, ssl, struct, subprocess, tempfile, time
+import base64, hashlib, http.server, json, os, ssl, struct, subprocess, tempfile, threading, time
 
 def lp(b):
     return struct.pack(">I", len(b)) + b
@@ -120,12 +173,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-server = http.server.ThreadingHTTPServer(("127.0.0.1", 8443), Handler)
-server.daemon_threads = True
-context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-context.load_cert_chain("/broker/tls.pem", "/broker/tls.key")
-server.socket = context.wrap_socket(server.socket, server_side=True)
-server.serve_forever()
+def serve(port, chain, key):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.daemon_threads = True
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(chain, key)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    return server
+
+# 8443 chains to the CA in the system store, 8444 to the test's private CA.
+private = serve(8444, "/broker/private/chain.pem", "/broker/private/leaf.key")
+threading.Thread(target=private.serve_forever, daemon=True).start()
+serve(8443, "/broker/tls.pem", "/broker/tls.key").serve_forever()
 '''
 
 
@@ -143,14 +202,20 @@ class KeyReleaseBootTests(base.UserDataTests):
         if public.returncode:
             raise RuntimeError(public.stderr.decode())
         cls.release_key = public.stdout.decode().strip()
+        pki = base.docker("run", "--rm", base.IMAGE, "sh", "-c", PRIVATE_PKI)
+        if pki.returncode:
+            raise RuntimeError(pki.stderr.decode())
+        with tarfile.open(fileobj=io.BytesIO(pki.stdout)) as tar:
+            cls.pki = {member.name: tar.extractfile(member).read() for member in tar.getmembers()}
 
     def setUp(self):
         super().setUp()
         self.mode = "ok"
         self.line = None
 
-    def document(self, init):
-        return (f'{{"url":"{URL}","key":"test-disk","releaseKeys":["{self.release_key}"]'
+    def document(self, init, url=URL, ca=None):
+        ca = f',"ca":"{base64.b64encode(self.pki[ca]).decode()}"' if ca else ""
+        return (f'{{"url":"{url}","key":"test-disk","releaseKeys":["{self.release_key}"]{ca}'
                 + (',"init":true}' if init else "}"))
 
     def rootfs(self, workload):
@@ -163,8 +228,10 @@ class KeyReleaseBootTests(base.UserDataTests):
             "[Service]\nExecStart=\nExecStart=/usr/lib/confai/general-purpose-user-data-key "
             "--timeout 3 --initial-backoff 1 --max-backoff 2\n"
             # Start only once the harness has attached the disk.
-            f"ExecStartPre=/bin/sh -c 'until test -e {DISK_READY}; do sleep 0.2; done'\n")
-        for path, text in (("usr/local/bin/attestation-api", ATTESTATION_API), ("usr/local/bin/stub-broker", BROKER)):
+            f"ExecStartPre=/bin/sh -c 'until test -e {DISK_READY}; do sleep 0.2; done'\n"
+            "ExecStartPre=/usr/local/bin/family-probe\n")
+        for path, text in (("usr/local/bin/attestation-api", ATTESTATION_API), ("usr/local/bin/stub-broker", BROKER),
+                           ("usr/local/bin/family-probe", FAMILY_PROBE)):
             (root / path).write_text(text)
             (root / path).chmod(0o755)
         (system / "attestation-api.service").write_text(stub_unit("stub attestation-api", "/usr/local/bin/attestation-api"))
@@ -174,7 +241,9 @@ class KeyReleaseBootTests(base.UserDataTests):
         for name in ("general-purpose-user-data-key.service", "attestation-api.service", "stub-broker.service"):
             (wants / name).symlink_to(f"../{name}")
         shutil.copy2(EXTRA / "usr/lib/confai/general-purpose-user-data-key", root / "usr/lib/confai/")
-        (root / "broker").mkdir()
+        (root / "broker/private").mkdir(parents=True)
+        for name in ("chain.pem", "leaf.key"):
+            (root / "broker/private" / name).write_bytes(self.pki[name])
         (root / "broker/disk.key").write_bytes(self.key)
         (root / "broker/mode").write_text(self.mode + "\n")
         if self.line is not None:
@@ -212,6 +281,11 @@ class KeyReleaseBootTests(base.UserDataTests):
         self.boot()
         self.wait(lambda: self.status() == "unlocked", "the fetcher to init the disk")
         self.assert_runtime("active")
+        # The init above ran under the unit's RestrictAddressFamilies: the
+        # HTTPS and loopback requests, cryptsetup and systemctl start.
+        probe = json.loads(self.sh("cat /run/family-probe").stdout)
+        self.assertEqual(probe, {"netlink": "Address family not supported by protocol",
+                                 "localhost": ["AF_INET", "AF_INET6"]})
         self.wait(lambda: self.fetcher() == "inactive", "the fetcher to exit")
         self.assertEqual("", self.sh("ls /run | grep user-data-key || true").stdout.strip())
         self.assertIn("argon2id", self.sh(f"cryptsetup luksDump {self.device}").stdout)
@@ -313,6 +387,46 @@ class KeyReleaseBootTests(base.UserDataTests):
         self.wait(lambda: self.fetcher() == "inactive", "the fetcher to exit")
         self.assertEqual("unlocked", self.status())
         self.assert_runtime("active")
+        self.assert_running()
+
+
+    def test_key_private_ca(self):
+        self.boot()
+        self.succeeds(self.tool("init", key=self.key))
+        self.succeeds(self.tool("lock"))
+        # Each case rewrites the staged pubkey file and restarts the fetcher.
+        cases = {
+            "root": (PRIVATE_URL, "root.der", None),
+            "intermediate": (PRIVATE_URL, "intermediate.der", None),
+            "leaf": (PRIVATE_URL, "leaf.der", None),
+            "another CA": (PRIVATE_URL, "other-root.der", "unable to get local issuer certificate"),
+            "host-name mismatch": ("https://127.0.0.1:8444/v1/release", "root.der",
+                                   "IP address mismatch, certificate is not valid for '127.0.0.1'"),
+            "no ca": (PRIVATE_URL, None, "unable to get local issuer certificate"),
+            "no ca, system store": (URL, None, None),
+        }
+        for name, (url, ca, reason) in cases.items():
+            with self.subTest(name):
+                self.assertEqual("locked", self.status())
+                logged = len(self.journal().splitlines())
+                seen = len(self.requests())
+                line = "# confos-user-data-key/v1 " + self.document(init=False, url=url, ca=ca)
+                self.sh("mkdir -p /run/confai && cat > /run/confai/operator-pubkey "
+                        "&& systemctl restart general-purpose-user-data-key", stdin=line.encode() + b"\n")
+                if reason is None:
+                    self.wait(lambda: self.status() == "unlocked", f"the fetcher to unlock with {name}")
+                    self.assertEqual(seen + 1, len(self.requests()))
+                    self.wait(lambda: self.fetcher() == "inactive", "the fetcher to exit")
+                    self.succeeds(self.tool("lock"))
+                    continue
+                self.wait(lambda: reason in "\n".join(self.journal().splitlines()[logged:]),
+                          f"the fetcher to log {reason!r}")
+                self.assertIn("SSLCertVerificationError", "\n".join(self.journal().splitlines()[logged:]))
+                self.assertEqual(seen, len(self.requests()), "a request got past the TLS handshake")
+                self.assertEqual("locked", self.status())
+                self.assertEqual("active", self.fetcher())
+                self.assert_running()
+        self.sh("systemctl stop general-purpose-user-data-key")
         self.assert_running()
 
 
