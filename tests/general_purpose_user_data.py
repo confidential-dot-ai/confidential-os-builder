@@ -38,6 +38,7 @@ RUN apt-get update -qq \\
 """
 FAKE_BLOCK = "/run/fake-sys-block"
 RUNTIME = ("containerd.service", "docker.socket", "docker.service", "otelcol.service")
+OCI_ROOTS = ("/var/lib/docker-scratch", "/var/lib/containerd-scratch")
 WORKLOAD = 'ghcr.io/stefanprodan/podinfo@sha256:' + "a" * 64
 AF_ALG = 38
 EAFNOSUPPORT = 97
@@ -131,6 +132,7 @@ class UserDataTests(unittest.TestCase):
         self.disk.mkdir()
         self.key = os.urandom(64)
         self.loops = {}
+        self.scratch = False
 
     def rootfs(self, workload):
         root = self.dir / "rootfs"
@@ -250,9 +252,11 @@ class UserDataTests(unittest.TestCase):
         if container in self.loops:
             devices = " ".join(self.loops.pop(container))
             self.sh(f"umount /var/lib/user-data; cryptsetup close user-data; umount /sys/block; losetup -d {devices}; "
-                    "if test -e /run/scratch-loop; then "
-                    "umount /var/lib/docker-scratch /var/lib/containerd-scratch /state; "
-                    "cryptsetup close scratch; losetup -d $(cat /run/scratch-loop); fi",
+                    # The boot may still be mounting it when a test fails early.
+                    "if test -e /run/scratch-loop; then for i in $(seq 20); do "
+                    "awk '$(NF-1) == \"/dev/mapper/scratch\" {print $5}' /proc/self/mountinfo | xargs -r umount; "
+                    "{ ! test -e /dev/mapper/scratch || cryptsetup close scratch; } && break; sleep 0.5; done; "
+                    "losetup -d $(cat /run/scratch-loop); fi",
                     check=False, container=container)
         docker("rm", "-f", container)
 
@@ -280,6 +284,19 @@ class UserDataTests(unittest.TestCase):
     def assert_runtime(self, state):
         self.assertEqual({unit: state for unit in RUNTIME}, self.active(RUNTIME))
         self.assertEqual("", self.sh("systemctl --failed --no-legend").stdout.strip())
+
+    def mounts(self, target):
+        """Root, type and source of every mount on target, stacked ones included."""
+        return self.sh(f"awk '$5 == \"{target}\" {{print $4, $(NF-2), $(NF-1)}}' /proc/self/mountinfo").stdout.splitlines()
+
+    def assert_prepare_reruns(self):
+        """A second run of the prepare step keeps one mount on each runtime root, and its data."""
+        self.sh("touch /var/lib/containerd-scratch/kept")
+        self.sh("systemctl restart general-purpose-oci-workload-prepare.service docker.service")
+        for root in OCI_ROOTS:
+            self.assertEqual(1, len(self.mounts(root)), f"{root} is mounted again on a re-run")
+        self.sh("test -e /var/lib/containerd-scratch/kept")
+        self.assert_runtime("active")
 
     def test_locked_boot_init_unlock_lock_and_reboot(self):
         self.boot()
@@ -425,8 +442,9 @@ class UserDataTests(unittest.TestCase):
                 self.assertEqual("/var/lib/docker-scratch", daemon["data-root"])
                 self.assertIn('root = "/var/lib/containerd-scratch"', self.sh("cat /etc/containerd/config.toml").stdout)
                 # Not on overlay /var, where containerd's snapshotter cannot work.
-                for root in ("/var/lib/docker-scratch", "/var/lib/containerd-scratch"):
-                    self.assertEqual("tmpfs", self.sh(f"findmnt -n -o FSTYPE {root}").stdout.strip())
+                for root in OCI_ROOTS:
+                    self.assertEqual([f"/oci/{os.path.basename(root)} tmpfs tmpfs"], self.mounts(root))
+                self.assert_prepare_reruns()
                 self.assertNotEqual(0, self.sh("mountpoint -q /var/lib/user-data", check=False).returncode)
                 self.poweroff()
 
@@ -435,23 +453,12 @@ class UserDataTests(unittest.TestCase):
         os.truncate(self.disk / "scratch.raw", 256 << 20)
         self.boot(workload=True, scratch=True)
         self.assert_runtime("active")
-
-        def mounts(target):
-            """Source and type of every mount on target, stacked ones included."""
-            return self.sh(f"awk '$5 == \"{target}\" {{print $4, $(NF-2), $(NF-1)}}' /proc/self/mountinfo").stdout.splitlines()
-
-        roots = ("/var/lib/docker-scratch", "/var/lib/containerd-scratch")
-        for root in roots:
+        for root in OCI_ROOTS:
             # A second mount of the initrd's filesystem, which stays mounted.
-            self.assertEqual([f"/oci/{root.rsplit('/', 1)[1]} ext4 /dev/mapper/scratch"], mounts(root))
-        self.assertEqual(["/ ext4 /dev/mapper/scratch"], mounts("/state"))
+            self.assertEqual([f"/oci/{os.path.basename(root)} ext4 /dev/mapper/scratch"], self.mounts(root))
+        self.assertEqual(["/ ext4 /dev/mapper/scratch"], self.mounts("/state"))
         self.assertEqual("", self.sh("ls /run | grep oci-roots || true").stdout)
-        self.sh("touch /var/lib/containerd-scratch/kept")
-        self.sh("systemctl restart general-purpose-oci-workload-prepare.service docker.service")
-        for root in roots:
-            self.assertEqual(1, len(mounts(root)), f"{root} is mounted again on a re-run")
-        self.sh("test -e /var/lib/containerd-scratch/kept")
-        self.assert_runtime("active")
+        self.assert_prepare_reruns()
         self.poweroff()
         names = [(block / "dm/name").read_text().strip() for block in Path("/sys/block").glob("dm-*")]
         self.assertNotIn("scratch", names, "the scratch mapping must not outlive the test")
