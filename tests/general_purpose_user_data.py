@@ -157,7 +157,9 @@ class UserDataTests(unittest.TestCase):
         (system / "docker.socket").write_text("[Socket]\nListenStream=/run/docker.sock\n")
         # Docker stops its containers through containerd, so it has to stop first.
         (system / "docker.service").write_text(
-            "[Unit]\nRequires=docker.socket\nAfter=docker.socket\n[Service]\nExecStart=/bin/sleep infinity\n"
+            # Docker's own unit limits starts as this does.
+            "[Unit]\nRequires=docker.socket\nAfter=docker.socket\nStartLimitBurst=3\nStartLimitIntervalSec=60\n"
+            "[Service]\nExecStart=/bin/sleep infinity\n"
             "ExecStop=-/bin/sh -c 'systemctl is-active -q containerd.service && touch /run/docker-stopped-first'\n")
         for unit in ("containerd.service", "docker.service", "docker.socket"):
             shutil.copytree(EXTRA / f"etc/systemd/system/{unit}.d", system / f"{unit}.d")
@@ -402,6 +404,15 @@ class UserDataTests(unittest.TestCase):
                 "until [ $(systemctl show -P NRestarts otelcol.service) = 1 ] && systemctl is-active -q otelcol.service; "
                 "do sleep 0.5; done", timeout=60)
         self.assert_runtime("active")
+
+    def test_unlocks_again_within_docker_start_limit(self):
+        self.boot()
+        self.succeeds(self.tool("init", key=self.key))
+        for attempt in range(4):
+            with self.subTest(attempt=attempt):
+                self.succeeds(self.tool("lock"))
+                self.succeeds(self.tool("unlock", key=self.key))
+                self.assert_runtime("active")
 
     def test_never_mounts_what_it_did_not_format(self):
         self.boot()

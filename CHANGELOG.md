@@ -41,7 +41,8 @@ a warning.
   boot. An OCI workload also moves containerd's root to scratch, so it runs
   with the disk locked or absent. otelcol now starts and stops with Docker,
   and a lock that stops it while its container is still starting leaves no
-  failed unit.
+  failed unit. An unlock resets Docker's start limit, so locking and
+  unlocking again within a minute no longer fails Docker.
   The images now install `cryptsetup-bin`, `dmsetup` (for its udev rules)
   and `e2fsprogs`.
   See [Persistent user-data](docs/GENERAL-PURPOSE.md#persistent-user-data).
