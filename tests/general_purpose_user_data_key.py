@@ -580,6 +580,7 @@ class UnitTests(unittest.TestCase):
         self.assertIn("Type=exec", text)
         self.assertIn("KillMode=mixed", text)
         self.assertIn("TimeoutStopSec=infinity", text)
+        self.assertIn("RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6", text.splitlines())
         # A unit that the runtime waits for would deadlock confos-user-data's
         # systemctl start; a mount namespace would hide the mount.
         for word in ("Before=", "ProtectSystem", "PrivateTmp", "PrivateDevices", "ProtectHome", "PrivateMounts",
