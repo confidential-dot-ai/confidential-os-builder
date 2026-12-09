@@ -8,7 +8,7 @@ if [[ -n "${BUILDROOT:-}" && "${CONFOS_CONTAINER_IN_CHROOT:-0}" != 1 ]]; then
     exit 0
 fi
 
-for binary in containerd docker dockerd runc cryptsetup mkfs.ext4 cmp; do
+for binary in containerd docker dockerd runc cryptsetup mkfs.ext4 cmp openssl; do
     command -v "$binary" >/dev/null
 done
 test -f /usr/lib/udev/rules.d/95-dm-notify.rules

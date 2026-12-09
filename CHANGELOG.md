@@ -11,6 +11,22 @@ a warning.
 
 ## [Unreleased]
 
+### Added
+- The general-purpose images can unlock the user-data disk at boot without
+  anyone logging in. A `# confos-user-data-key/v1` line in the `pubkey` file
+  names a key-release service the tenant runs, for example in front of
+  HashiCorp Vault or a cloud KMS. `general-purpose-user-data-key.service`
+  sends it a quote over a fresh RSA key, checks the answer's Ed25519
+  signature against the line's release keys, and pipes the unwrapped key
+  into `confos-user-data unlock`, or `init` when the line has
+  `"init":true`. An optional `ca` in the line names the one certificate the
+  guest trusts for the service, for a service behind a private CA. Without
+  the line nothing changes. It uses python3 and the
+  `openssl` CLI already in the image; no package is added. See
+  [User-data key release](docs/USER-DATA-KEY-RELEASE.md).
+  **Alters measurements** of the `general-purpose`, `general-purpose-snp`
+  and `general-purpose-gpu` images.
+
 ### Fixed
 - `tdx-measure extract-platform` fails on a CCEL boot variable whose name
   is not `BootOrder` or `Boot####` (upper-case hex), instead of using that
@@ -28,7 +44,10 @@ a warning.
   is LUKS2 aes-xts-plain64 without integrity protection. Until it is
   unlocked, containerd, Docker and otelcol stay down without failing the
   boot. An OCI workload also moves containerd's root to scratch, so it runs
-  with the disk locked or absent. otelcol now starts and stops with Docker.
+  with the disk locked or absent. otelcol now starts and stops with Docker,
+  and a lock that stops it while its container is still starting leaves no
+  failed unit. An unlock resets Docker's start limit, so locking and
+  unlocking again within a minute no longer fails Docker.
   The images now install `cryptsetup-bin`, `dmsetup` (for its udev rules)
   and `e2fsprogs`.
   See [Persistent user-data](docs/GENERAL-PURPOSE.md#persistent-user-data).

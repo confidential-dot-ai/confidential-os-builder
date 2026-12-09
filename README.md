@@ -33,6 +33,7 @@ qemu-system-x86_64 \
 | [Threat model](docs/THREAT_MODEL.md) | What confos images defend against, trust assumptions, explicit non-goals |
 | [Deploying](docs/DEPLOYING.md) | Production host requirements, KubeVirt, scratch disks, operational policy |
 | [General-purpose images](docs/GENERAL-PURPOSE.md) | Opt-in CPU/GPU CVMs: Docker, package installs, open networking and SSH; GPU adds CDI and NCCL |
+| [User-data key release](docs/USER-DATA-KEY-RELEASE.md) | The protocol a general-purpose guest uses to fetch its disk key from a tenant-run service at boot |
 | [Manifest reference](docs/MANIFEST.md) | Every `manifest.json` field and its role in verification |
 | [Versioning](docs/VERSIONING.md) | Version scheme and what invalidates published measurements |
 | [Concepts](docs/CONCEPTS.md) | Ground-up explanations: UEFI, UKI, dm-verity, IGVM, measured boot |

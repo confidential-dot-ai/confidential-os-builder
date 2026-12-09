@@ -123,6 +123,9 @@ mount_disk() {
         die "could not mount the opened disk; it is closed again"
     fi
     if [[ ! -e $OCI_WORKLOAD ]]; then
+        # docker.service allows three starts a minute. A tenant who locks and
+        # unlocks again is not a crash loop: reset the limit before starting.
+        systemctl reset-failed "${RUNTIME[@]}"
         systemctl start "${RUNTIME[@]}"
     fi
     echo "user-data unlocked at $MOUNTPOINT"

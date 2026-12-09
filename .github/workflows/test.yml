@@ -61,6 +61,7 @@ jobs:
                   python3 tests/observability_config.py
                   python3 tests/general_purpose_attest.py
                   python3 tests/general_purpose_oci_workload.py
+                  python3 tests/general_purpose_user_data_key.py
                   python3 tests/ci_images.py
                   python3 tests/diagnostic_workflow.py
                   python3 tests/gpu_module_cache.py
@@ -70,6 +71,8 @@ jobs:
               run: python3 tests/gpu_modules_latch_boot.py
             - name: Boot systemd with an encrypted user-data disk
               run: python3 tests/general_purpose_user_data.py
+            - name: Boot systemd with the user-data key fetcher
+              run: python3 tests/general_purpose_user_data_key_boot.py
 
     kernel-checksum:
         name: Test kernel.org checksum verification
