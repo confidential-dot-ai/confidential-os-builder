@@ -111,7 +111,9 @@ def back_roots(mount, umount, scratch_device, run_dir):
     """Mount a directory of the scratch filesystem, or of a tmpfs, on each
     runtime root. /var is an overlay, and containerd's overlayfs snapshotter
     cannot put its upper directories on an overlay."""
-    if os.path.ismount(CONTAINERD_ROOT):
+    # A re-run after a half-done bind backs only what is still missing.
+    roots = [root for root in (DATA_ROOT, CONTAINERD_ROOT) if not os.path.ismount(root)]
+    if not roots:
         return
     staging = tempfile.mkdtemp(prefix="oci-roots.", dir=run_dir)
     if os.path.exists(scratch_device):
@@ -121,7 +123,7 @@ def back_roots(mount, umount, scratch_device, run_dir):
     else:
         subprocess.run([mount, "-t", "tmpfs", "-o", TMPFS_OPTIONS, "tmpfs", staging], check=True)
     try:
-        for root in (DATA_ROOT, CONTAINERD_ROOT):
+        for root in roots:
             source = os.path.join(staging, "oci", os.path.basename(root))
             os.makedirs(source, mode=0o711, exist_ok=True)
             subprocess.run([mount, "--mkdir", "--bind", source, root], check=True)
