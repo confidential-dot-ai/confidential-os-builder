@@ -66,6 +66,20 @@ stop)
     esac ;;
 esac
 """
+# Stands in for the initrd with a confai-scratch disk: a plain dm-crypt
+# mapping named scratch, formatted ext4 and mounted under the state overlays.
+STAGE_SCRATCH = """#!/bin/sh
+set -e
+device=$(losetup -f)
+test -b $device || mknod $device b 7 ${device#/dev/loop}
+losetup $device /disk/scratch.raw
+echo $device > /run/scratch-loop
+cryptsetup open --batch-mode --type plain --cipher aes-xts-plain64 --key-size 512 \\
+    --key-file /dev/urandom --keyfile-size 64 $device scratch
+mkfs.ext4 -q /dev/mapper/scratch
+mkdir -p /state
+mount /dev/mapper/scratch /state
+"""
 
 
 def docker(*args, **kwargs):
@@ -171,12 +185,21 @@ class UserDataTests(unittest.TestCase):
         (root / "etc/confos/observability").mkdir(parents=True)
         (root / "etc/confos/observability/otelcol.yaml").write_text("")
         (root / "var/lib/user-data").mkdir(parents=True)
+        if self.scratch:
+            (root / "usr/local/sbin").mkdir(parents=True)
+            (root / "usr/local/sbin/stage-scratch").write_text(STAGE_SCRATCH)
+            (root / "usr/local/sbin/stage-scratch").chmod(0o755)
+            (system / "stage-scratch.service").write_text(
+                "[Unit]\nDefaultDependencies=no\nBefore=general-purpose-oci-workload-prepare.service\n"
+                "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/local/sbin/stage-scratch\n")
+            enable("sysinit.target", "stage-scratch.service")
         if workload:
             (root / "pubkey").write_text("# confos-oci-workload/v1 " + json.dumps({"image": WORKLOAD}) + "\n")
         return root
 
-    def boot(self, workload=False, disk=True):
+    def boot(self, workload=False, disk=True, scratch=False):
         """Start a container, attach the disk as a loop device and wait for the boot to finish."""
+        self.scratch = scratch
         loop, dm = self.majors
         container = docker(
             "create", "--cap-add", "SYS_ADMIN", "--security-opt", f"seccomp={self.seccomp}",
@@ -192,6 +215,9 @@ class UserDataTests(unittest.TestCase):
         self.container = container
         self.loops[container] = []
         self.sh(f"mkdir -p {FAKE_BLOCK} && mount --bind {FAKE_BLOCK} /sys/block")
+        if scratch:
+            # stage-scratch picks a free loop device too.
+            self.sh("until test -e /run/scratch-loop; do sleep 0.1; done", timeout=60)
         if disk:
             self.device = self.attach("user-data.raw", "scsi")
         result = self.sh("until test -S /run/systemd/private; do sleep 0.2; done; systemctl is-system-running --wait",
@@ -221,10 +247,13 @@ class UserDataTests(unittest.TestCase):
     def poweroff(self, container=None):
         """Remove the container, first detaching the host-global devices it made."""
         container = container or self.container
-        devices = self.loops.pop(container, [])
-        if devices:
-            self.sh(f"umount /var/lib/user-data; cryptsetup close user-data; umount /sys/block; "
-                    f"losetup -d {' '.join(devices)}", check=False, container=container)
+        if container in self.loops:
+            devices = " ".join(self.loops.pop(container))
+            self.sh(f"umount /var/lib/user-data; cryptsetup close user-data; umount /sys/block; losetup -d {devices}; "
+                    "if test -e /run/scratch-loop; then "
+                    "umount /var/lib/docker-scratch /var/lib/containerd-scratch /state; "
+                    "cryptsetup close scratch; losetup -d $(cat /run/scratch-loop); fi",
+                    check=False, container=container)
         docker("rm", "-f", container)
 
     def sh(self, script, check=True, stdin=b"", timeout=300, container=None):
@@ -400,6 +429,32 @@ class UserDataTests(unittest.TestCase):
                     self.assertEqual("tmpfs", self.sh(f"findmnt -n -o FSTYPE {root}").stdout.strip())
                 self.assertNotEqual(0, self.sh("mountpoint -q /var/lib/user-data", check=False).returncode)
                 self.poweroff()
+
+    def test_workload_roots_on_the_scratch_disk_survive_a_rerun(self):
+        (self.disk / "scratch.raw").write_bytes(b"")
+        os.truncate(self.disk / "scratch.raw", 256 << 20)
+        self.boot(workload=True, scratch=True)
+        self.assert_runtime("active")
+
+        def mounts(target):
+            """Source and type of every mount on target, stacked ones included."""
+            return self.sh(f"awk '$5 == \"{target}\" {{print $4, $(NF-2), $(NF-1)}}' /proc/self/mountinfo").stdout.splitlines()
+
+        roots = ("/var/lib/docker-scratch", "/var/lib/containerd-scratch")
+        for root in roots:
+            # A second mount of the initrd's filesystem, which stays mounted.
+            self.assertEqual([f"/oci/{root.rsplit('/', 1)[1]} ext4 /dev/mapper/scratch"], mounts(root))
+        self.assertEqual(["/ ext4 /dev/mapper/scratch"], mounts("/state"))
+        self.assertEqual("", self.sh("ls /run | grep oci-roots || true").stdout)
+        self.sh("touch /var/lib/containerd-scratch/kept")
+        self.sh("systemctl restart general-purpose-oci-workload-prepare.service docker.service")
+        for root in roots:
+            self.assertEqual(1, len(mounts(root)), f"{root} is mounted again on a re-run")
+        self.sh("test -e /var/lib/containerd-scratch/kept")
+        self.assert_runtime("active")
+        self.poweroff()
+        names = [(block / "dm/name").read_text().strip() for block in Path("/sys/block").glob("dm-*")]
+        self.assertNotIn("scratch", names, "the scratch mapping must not outlive the test")
 
 
 if __name__ == "__main__":
