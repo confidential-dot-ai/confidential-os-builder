@@ -41,6 +41,31 @@ RUNTIME = ("containerd.service", "docker.socket", "docker.service", "otelcol.ser
 WORKLOAD = 'ghcr.io/stefanprodan/podinfo@sha256:' + "a" * 64
 AF_ALG = 38
 EAFNOSUPPORT = 97
+# Stands in for the docker CLI in otelcol.service. /run/fake-docker/mode is how
+# far the collector's container got when the unit stops, as Docker 29 behaves:
+# pulling (docker stop fails, the CLI exits 143 on SIGTERM), created (docker
+# stop does nothing and the forwarded SIGTERM is lost), starting (PID 1 ignores
+# SIGTERM, so it is killed: 137) or go-start (Go exits 2 on SIGTERM).
+FAKE_DOCKER = """#!/bin/bash
+state=/run/fake-docker
+mode=$(cat $state/mode 2>/dev/null || echo running)
+case $1 in
+run)
+    mkdir -p $state
+    rm -f $state/exit
+    if [[ $mode == pulling ]]; then trap 'exit 143' TERM; else trap '' TERM; fi
+    until [[ -e $state/exit ]]; do sleep 0.1; done
+    exit "$(cat $state/exit)" ;;
+stop)
+    case $mode in
+    pulling) echo "Error response from daemon: No such container: $4" >&2; exit 1 ;;
+    created) echo starting > $state/mode ;;
+    starting) echo 137 > $state/exit ;;
+    go-start) echo 2 > $state/exit ;;
+    *) echo 0 > $state/exit ;;
+    esac ;;
+esac
+"""
 
 
 def docker(*args, **kwargs):
@@ -113,7 +138,10 @@ class UserDataTests(unittest.TestCase):
             "ExecStop=-/bin/sh -c 'systemctl is-active -q containerd.service && touch /run/docker-stopped-first'\n")
         for unit in ("containerd.service", "docker.service", "docker.socket"):
             shutil.copytree(EXTRA / f"etc/systemd/system/{unit}.d", system / f"{unit}.d")
-        (system / "otelcol.service").write_text(strip_exec(OTELCOL.read_text()))
+        shutil.copy2(OTELCOL, system / "otelcol.service")
+        (root / "usr/bin").mkdir(parents=True)
+        (root / "usr/bin/docker").write_text(FAKE_DOCKER)
+        (root / "usr/bin/docker").chmod(0o755)
         units = EXTRA / "usr/lib/systemd/system"
         (system / "general-purpose-oci-workload-prepare.service").write_text(
             (units / "general-purpose-oci-workload-prepare.service").read_text())
@@ -284,6 +312,25 @@ class UserDataTests(unittest.TestCase):
         self.assertEqual("locked", self.status())
         self.succeeds(self.tool("unlock", key=self.key))
         self.assertEqual("kept\n", self.sh("cat /var/lib/user-data/file").stdout)
+        self.assert_runtime("active")
+
+    def test_lock_right_after_unlock_leaves_no_failed_unit(self):
+        self.boot()
+        self.succeeds(self.tool("init", key=self.key))
+        self.succeeds(self.tool("lock"))
+        for mode in ("pulling", "created", "starting", "go-start"):
+            with self.subTest(mode):
+                self.sh(f"mkdir -p /run/fake-docker && echo {mode} > /run/fake-docker/mode")
+                self.succeeds(self.tool("unlock", key=self.key))
+                self.succeeds(self.tool("lock"))
+                self.assertEqual("locked", self.status())
+                self.assert_runtime("inactive")
+                self.sh("rm /run/fake-docker/mode; systemctl reset-failed")
+        # A collector that exits 2 on its own still restarts.
+        self.succeeds(self.tool("unlock", key=self.key))
+        self.sh("echo 2 > /run/fake-docker/exit; "
+                "until [ $(systemctl show -P NRestarts otelcol.service) = 1 ] && systemctl is-active -q otelcol.service; "
+                "do sleep 0.5; done", timeout=60)
         self.assert_runtime("active")
 
     def test_never_mounts_what_it_did_not_format(self):

@@ -15,7 +15,14 @@ Restart=always
 RestartSec=5
 ExecStartPre=-/usr/bin/docker rm -f confos-otelcol
 ExecStart=/usr/bin/docker run --rm --name confos-otelcol --network host --memory=512m --memory-swap=512m --cpus=1 --pids-limit=128 --env GOMEMLIMIT=256MiB --log-driver=local --log-opt max-size=10m --log-opt max-file=3 --read-only --cap-drop ALL --security-opt no-new-privileges=true --tmpfs /tmp:rw,noexec,nosuid,size=16m -v /etc/confos/observability/otelcol.yaml:/etc/otelcol/config.yaml:ro docker.io/otel/opentelemetry-collector-contrib@sha256:7f22d2a6748110ffb6a59bc0df448bccbf501cdb667d610ede4c61d3863d5849 --config=/etc/otelcol/config.yaml
-ExecStop=/usr/bin/docker stop -t 10 confos-otelcol
+# A stop can land while docker run is still starting the container (lock
+# right after unlock). Before the container exists, docker stop fails and the
+# CLI exits 143 on SIGTERM. Once it is created but not running, docker stop
+# does nothing and the CLI forwards SIGTERM to nowhere, so retry until the
+# CLI is gone. A collector stopped before it handles SIGTERM exits 2 (Go as
+# PID 1) or is killed after the timeout (137).
+ExecStop=/bin/sh -c 'while kill -0 "$MAINPID" 2>/dev/null; do /usr/bin/docker stop -t 10 confos-otelcol >/dev/null 2>&1 || kill -TERM "$MAINPID"; sleep 1; done'
+SuccessExitStatus=2 137 143
 
 [Install]
 WantedBy=docker.service
