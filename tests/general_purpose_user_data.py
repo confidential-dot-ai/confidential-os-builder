@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +56,7 @@ run)
     mkdir -p $state
     rm -f $state/exit
     if [[ $mode == pulling ]]; then trap 'exit 143' TERM; else trap '' TERM; fi
+    touch $state/running
     until [[ -e $state/exit ]]; do sleep 0.1; done
     exit "$(cat $state/exit)" ;;
 stop)
@@ -93,6 +95,11 @@ def device_major(name):
         if len(fields) == 2 and fields[1] == name:
             return fields[0]
     raise unittest.SkipTest(f"the kernel has no {name} driver")
+
+
+def mapped():
+    """The names of the host's device-mapper devices, which every container shares."""
+    return {(block / "dm/name").read_text().strip() for block in Path("/sys/block").glob("dm-*")}
 
 
 def strip_exec(text, command="/bin/sleep infinity"):
@@ -202,6 +209,12 @@ class UserDataTests(unittest.TestCase):
     def boot(self, workload=False, disk=True, scratch=False):
         """Start a container, attach the disk as a loop device and wait for the boot to finish."""
         self.scratch = scratch
+        # Another run's mapping of the same name would be taken for this one's.
+        deadline = time.monotonic() + 300
+        while busy := {"user-data", "scratch"} & mapped():
+            if time.monotonic() > deadline:
+                self.fail(f"another run still maps {busy}")
+            time.sleep(1)
         loop, dm = self.majors
         container = docker(
             "create", "--cap-add", "SYS_ADMIN", "--security-opt", f"seccomp={self.seccomp}",
@@ -291,11 +304,16 @@ class UserDataTests(unittest.TestCase):
 
     def assert_prepare_reruns(self):
         """A second run of the prepare step keeps one mount on each runtime root, and its data."""
+        mounted = {root: self.mounts(root) for root in OCI_ROOTS}
+        self.assertEqual([1, 1], [len(m) for m in mounted.values()])
         self.sh("touch /var/lib/containerd-scratch/kept")
         self.sh("systemctl restart general-purpose-oci-workload-prepare.service docker.service")
-        for root in OCI_ROOTS:
-            self.assertEqual(1, len(self.mounts(root)), f"{root} is mounted again on a re-run")
+        self.assertEqual(mounted, {root: self.mounts(root) for root in OCI_ROOTS}, "a re-run mounts a root again")
         self.sh("test -e /var/lib/containerd-scratch/kept")
+        # As after a run whose second bind failed.
+        self.sh("umount /var/lib/containerd-scratch")
+        self.sh("systemctl restart general-purpose-oci-workload-prepare.service docker.service")
+        self.assertEqual(mounted, {root: self.mounts(root) for root in OCI_ROOTS}, "a re-run after a half-done bind")
         self.assert_runtime("active")
 
     def test_locked_boot_init_unlock_lock_and_reboot(self):
@@ -360,6 +378,12 @@ class UserDataTests(unittest.TestCase):
         self.assertEqual("kept\n", self.sh("cat /var/lib/user-data/file").stdout)
         self.assert_runtime("active")
 
+    def unlock_collector(self):
+        """Unlock, then wait for otelcol's docker run, which starts after unlock returns."""
+        self.sh("rm -f /run/fake-docker/running")
+        self.succeeds(self.tool("unlock", key=self.key))
+        self.sh("until test -e /run/fake-docker/running; do sleep 0.1; done", timeout=60)
+
     def test_lock_right_after_unlock_leaves_no_failed_unit(self):
         self.boot()
         self.succeeds(self.tool("init", key=self.key))
@@ -367,13 +391,13 @@ class UserDataTests(unittest.TestCase):
         for mode in ("pulling", "created", "starting", "go-start"):
             with self.subTest(mode):
                 self.sh(f"mkdir -p /run/fake-docker && echo {mode} > /run/fake-docker/mode")
-                self.succeeds(self.tool("unlock", key=self.key))
+                self.unlock_collector()
                 self.succeeds(self.tool("lock"))
                 self.assertEqual("locked", self.status())
                 self.assert_runtime("inactive")
                 self.sh("rm /run/fake-docker/mode; systemctl reset-failed")
         # A collector that exits 2 on its own still restarts.
-        self.succeeds(self.tool("unlock", key=self.key))
+        self.unlock_collector()
         self.sh("echo 2 > /run/fake-docker/exit; "
                 "until [ $(systemctl show -P NRestarts otelcol.service) = 1 ] && systemctl is-active -q otelcol.service; "
                 "do sleep 0.5; done", timeout=60)
@@ -460,8 +484,7 @@ class UserDataTests(unittest.TestCase):
         self.assertEqual("", self.sh("ls /run | grep oci-roots || true").stdout)
         self.assert_prepare_reruns()
         self.poweroff()
-        names = [(block / "dm/name").read_text().strip() for block in Path("/sys/block").glob("dm-*")]
-        self.assertNotIn("scratch", names, "the scratch mapping must not outlive the test")
+        self.assertNotIn("scratch", mapped(), "the scratch mapping must not outlive the test")
 
 
 if __name__ == "__main__":
