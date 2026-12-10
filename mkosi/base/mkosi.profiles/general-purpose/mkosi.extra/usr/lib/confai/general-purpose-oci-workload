@@ -10,8 +10,8 @@ HOSTDATA) may carry, besides OpenSSH key lines, one line
 sshd reads `#` lines as comments. The JSON object names the image by digest
 and may add "command" (a list of strings, the arguments after the image),
 "env" (an object of strings) and "docker" (true or false). With "docker"
-true the container gets the guest's Docker socket, which is root in the
-guest: it can start containers with any device or mount. Because the line
+true the container gets the guest's Docker socket and the socket's group,
+which is root in the guest: it can start containers with any device or mount. Because the line
 sits in the bound file, a verifier that checks the launch binding has checked
 the workload, and that grant, too.
 
@@ -119,7 +119,7 @@ def docker(docker_bin, *args, check=True):
     return subprocess.run([docker_bin, *args], check=check, stdin=subprocess.DEVNULL)
 
 
-def start(spec, docker_bin, gpu_cdi_spec):
+def start(spec, docker_bin, gpu_cdi_spec, docker_socket):
     """Pull the image by digest and run it, replacing any earlier container."""
     docker(docker_bin, "pull", spec["image"])
     docker(docker_bin, "rm", "--force", CONTAINER, check=False)
@@ -127,7 +127,8 @@ def start(spec, docker_bin, gpu_cdi_spec):
     if os.path.exists(gpu_cdi_spec):
         run += ["--device", "nvidia.com/gpu=all"]
     if spec["docker"]:
-        run += ["--volume", f"{DOCKER_SOCKET}:{DOCKER_SOCKET}"]
+        # The socket is root:docker 0660, and an image may run as any user.
+        run += ["--volume", f"{docker_socket}:{docker_socket}", "--group-add", str(os.stat(docker_socket).st_gid)]
     for name, value in sorted(spec["env"].items()):
         run += ["--env", f"{name}={value}"]
     run += ["--", spec["image"], *spec["command"]]
@@ -142,6 +143,7 @@ def main(argv=None):
     parser.add_argument("--daemon-json", default="/etc/docker/daemon.json")
     parser.add_argument("--docker", default="/usr/bin/docker")
     parser.add_argument("--gpu-cdi-spec", default=GPU_CDI_SPEC)
+    parser.add_argument("--docker-socket", default=DOCKER_SOCKET)
     args = parser.parse_args(argv)
     try:
         spec = workload(args.pubkey)
@@ -153,7 +155,7 @@ def main(argv=None):
     if args.step == "prepare":
         prepare(args.daemon_json)
     else:
-        start(spec, args.docker, args.gpu_cdi_spec)
+        start(spec, args.docker, args.gpu_cdi_spec, args.docker_socket)
     return 0
 
 

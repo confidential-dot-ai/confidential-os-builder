@@ -35,6 +35,8 @@ class RunnerTests(unittest.TestCase):
         self.docker.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {self.calls}\n[ "$1" != pull ] || [ ! -e {self.dir}/pull-fails ]\n')
         self.docker.chmod(0o755)
         self.gpu = self.dir / "nvidia.yaml"
+        self.socket = self.dir / "docker.sock"
+        self.socket.touch()
 
     def bundle(self, *workloads, keys=(KEY,)):
         lines = list(keys) + ["# confos-oci-workload/v1 " + (w if isinstance(w, str) else json.dumps(w)) for w in workloads]
@@ -43,7 +45,7 @@ class RunnerTests(unittest.TestCase):
     def run_step(self, step):
         return subprocess.run(
             [sys.executable, "-I", str(RUNNER), step, "--pubkey", str(self.pubkey), "--daemon-json", str(self.daemon),
-             "--docker", str(self.docker), "--gpu-cdi-spec", str(self.gpu)],
+             "--docker", str(self.docker), "--gpu-cdi-spec", str(self.gpu), "--docker-socket", str(self.socket)],
             capture_output=True, text=True)
 
     def docker_calls(self):
@@ -86,12 +88,13 @@ class RunnerTests(unittest.TestCase):
             self.bundle(workload)
             self.assertEqual(self.run_step("start").returncode, 0)
             self.assertNotIn("docker.sock", self.docker_calls()[-1])
+            self.assertNotIn("--group-add", self.docker_calls()[-1])
         self.bundle({"image": IMAGE, "docker": True, "env": {"A": "1"}})
         self.assertEqual(self.run_step("start").returncode, 0)
         self.assertEqual(
             self.docker_calls()[-1],
             "run --detach --name confos-workload --network host --restart unless-stopped"
-            " --volume /var/run/docker.sock:/var/run/docker.sock --env A=1 -- " + IMAGE)
+            f" --volume {self.socket}:{self.socket} --group-add {self.socket.stat().st_gid} --env A=1 -- " + IMAGE)
 
     def test_a_failed_pull_fails_the_unit(self):
         (self.dir / "pull-fails").touch()

@@ -14,8 +14,8 @@ a warning.
 ### Added
 - A launch-bound OCI workload may ask for the guest's Docker socket:
   `"docker": true` in the `# confos-oci-workload/v1` line mounts
-  `/var/run/docker.sock` into `confos-workload`, for a workload that builds
-  images or starts other containers. The socket is root in the guest, and
+  `/var/run/docker.sock` into `confos-workload` and adds the socket's group
+  to it, for a workload that builds images or starts other containers. The socket is root in the guest, and
   the field is inside the bytes bound into RTMR[3]/HOSTDATA, so the launch
   binding shows whether a workload was given it. Lines without the field
   run as before. **Alters measurements** of the `general-purpose` and

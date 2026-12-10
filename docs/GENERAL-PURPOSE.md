@@ -146,8 +146,9 @@ a tag alone is refused. `command` (arguments after the image) and `env` are
 optional. sshd reads the line as a comment, and the file may hold no SSH key
 at all, in which case nobody can log in.
 
-`"docker": true` mounts the guest's Docker socket into the container, for a
-workload that builds images or starts other containers. The socket is root
+`"docker": true` mounts the guest's Docker socket into the container and adds
+the socket's group to it, so an image that runs as another user than root can
+use it too. It is for a workload that builds images or starts other containers. The socket is root
 in the guest: through it the container can start another with any device,
 such as the TEE's quote device, or any mount. Leave it out for a workload that
 only serves. The field is part of the bound line, so a verifier that checks
@@ -158,8 +159,8 @@ At boot, `general-purpose-oci-workload-prepare` moves Docker's data root to
 scratch disk) before Docker starts, and `general-purpose-oci-workload` then
 pulls the image by digest and runs it as the container `confos-workload`
 with `--network host --restart unless-stopped`, adding
-`--device nvidia.com/gpu=all` on a GPU guest and the Docker socket when the
-line asks for it. A failed pull is retried every
+`--device nvidia.com/gpu=all` on a GPU guest and the Docker socket with its
+group when the line asks for it. A failed pull is retried every
 10 s. Each boot starts from empty Docker state and pulls again, so Docker
 checks the digest on every boot and no image layer lives on the
 host-readable user-data disk.
