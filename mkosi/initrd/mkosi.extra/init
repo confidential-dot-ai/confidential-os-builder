@@ -217,8 +217,9 @@ if [ -n "$OPKEY_DEV" ]; then
     mount -o ro "$OPKEY_DEV" /opkey 2>/dev/null || fail_opkey "mount $OPKEY_DEV failed"
     [ -s /opkey/pubkey ] || fail_opkey "no /opkey/pubkey on disk"
     # Copy the key into the post-switch_root filesystem because the hardened
-    # cred-release service cannot mount the ISO. The initrd stages exactly the
-    # bytes it binds, and the service rechecks that platform binding.
+    # cred-release service cannot mount the ISO. The initrd computes the
+    # binding from the staged copy, so the bytes it binds are the bytes the
+    # guest reads, and the service rechecks that platform binding.
     #
     # Stage under /run because /etc is read-only; the baked /etc/confai ->
     # /run/confai symlink preserves the consumer path. Bind the directory
@@ -230,11 +231,12 @@ if [ -n "$OPKEY_DEV" ]; then
     mount --bind /sysroot/run/confai /sysroot/run/confai \
         && mount -o remount,bind,ro /sysroot/run/confai \
         || fail_opkey "read-only bind of /run/confai failed"
+    [ -s /sysroot/run/confai/operator-pubkey ] || fail_opkey "staged pubkey is empty"
 
     if [ -w "$RTMR3" ]; then
         # --- TDX arm: extend SHA-384(pubkey) into RTMR[3] ---
         # sha384sum prints "<hex>  -" -> 96 hex chars. Sole hash site.
-        DIGEST_HEX=$(sha384sum < /opkey/pubkey | cut -d' ' -f1)
+        DIGEST_HEX=$(sha384sum < /sysroot/run/confai/operator-pubkey | cut -d' ' -f1)
         case "$DIGEST_HEX" in
             *[!0-9a-f]* | "") fail_opkey "sha384sum produced non-hex" ;;
         esac
@@ -259,7 +261,7 @@ if [ -n "$OPKEY_DEV" ]; then
         echo "initrd: RTMR[3] extended with operator key digest $DIGEST_HEX"
     elif [ -c /dev/sev-guest ]; then
         # --- SNP arm: verify sha256(pubkey) == report.HOSTDATA ---
-        WANT=$(sha256sum < /opkey/pubkey | cut -d' ' -f1)
+        WANT=$(sha256sum < /sysroot/run/confai/operator-pubkey | cut -d' ' -f1)
         case "$WANT" in
             *[!0-9a-f]* | "") fail_opkey "sha256sum produced non-hex" ;;
         esac
