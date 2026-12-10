@@ -244,6 +244,49 @@ The `Test kernel AML enforcement` CI job runs this harness on
 checksum-verified source and uploads its logs,
 resolved test configurations and result files.
 
+### Operator-key binding
+
+A launcher can attach an `opkeydata` disk whose `pubkey` file the guest
+trusts, for example for SSH logins. The host delivers that disk, and neither
+the manifest nor the launch measurement covers it. The guest's initrd ties
+the file it staged to a separate field of the same signed evidence, and it
+powers the guest off when it cannot:
+
+| Platform | Field | Guest staged a `pubkey` file | Guest staged no file |
+|---|---|---|---|
+| SEV-SNP | `HOST_DATA` | `SHA-256(pubkey)` | 32 zero bytes |
+| TDX | `RTMR[3]` after the initrd | `SHA-384(48 zero bytes ‖ SHA-384(pubkey))` | 48 zero bytes |
+
+`RTMR[3]` starts at 48 zero bytes, and extending it with 48 bytes `d` sets it
+to `SHA-384(RTMR[3] ‖ d)`. When the initrd stages a `pubkey` file it extends
+the register once, with `d = SHA-384(pubkey)`, before anything else does;
+without a file it does not extend it. To compute the expected value for a
+`pubkey` file:
+
+```sh
+python3 -c 'import hashlib, sys
+key = open(sys.argv[1], "rb").read()
+print(hashlib.sha384(bytes(48) + hashlib.sha384(key).digest()).hexdigest())' pubkey
+```
+
+No image this repository builds extends `RTMR[3]` after the initrd, so the
+table's value is the one a quote reports. The OCI workload line of a
+`general-purpose` guest is part of the `pubkey` file and adds no extend of
+its own. If you add software that extends `RTMR[3]` at runtime, the quote
+reports the table's value with those extends applied in order.
+`tdx-measure rtmr3` does not compute that: it starts from 48 zero bytes and
+encodes only workload-image digests, without the initrd's key extend.
+
+On SEV-SNP the host sets `HOST_DATA` at launch (QEMU `host-data=`). The
+launch digest and the manifest do not cover it.
+
+This shows which file the guest uses. It does not show that the file is the
+one its publisher meant: the host chooses the disk and, on SEV-SNP,
+`HOST_DATA`. Compute the table's value for the `pubkey` file you expect, or
+take the value for no file, and compare the field against it. Obtain that
+expectation as you obtain the manifest, through a channel the host cannot
+alter.
+
 ### SSH host keys of a general-purpose guest
 
 A `general-purpose` guest makes its SSH host keys at every boot, in its
@@ -351,6 +394,7 @@ For a production deployment, all of these should hold:
 - [ ] Fresh nonce round-tripped through the report/quote
 - [ ] Measurement matches the manifest (correct `smp` variant on SNP)
 - [ ] Debug policy bits are off
+- [ ] The [operator-key binding](#operator-key-binding) is the one for the `pubkey` file you expect, or the one for no file
 - [ ] Image was **not** built with `--profile dev` (its marker in the measured cmdline: `console=ttyS0`)
 - [ ] The measured cmdline carries `snp_measurement_registers=off` only if your verifier expects a plain `REPORT_DATA`
 - [ ] Approved artifacts include the mandatory trusted-AML kernel policy
