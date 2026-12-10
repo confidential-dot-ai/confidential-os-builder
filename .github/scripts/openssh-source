@@ -45,11 +45,24 @@ upstream=${upstream%-*}
 
 dsc="openssh_${version#1:}.dsc"
 curl -fsSL --output "$work/$dsc" "$POOL/$dsc"
+# gpgv ignores unsigned text before/after a clearsigned message; reject any
+# content outside the single PGP envelope since OPENSSH_DSC_SHA256 pins the
+# raw .dsc bytes that mkosi.sync parses.
+[ "$(head -n 1 "$work/$dsc")" = "-----BEGIN PGP SIGNED MESSAGE-----" ] ||
+    die "$dsc has unexpected content before PGP header"
+[ "$(tail -n 1 "$work/$dsc")" = "-----END PGP SIGNATURE-----" ] ||
+    die "$dsc has unexpected content after PGP signature"
+[ "$(grep -c "^-----BEGIN PGP SIGNED MESSAGE-----$" "$work/$dsc")" -eq 1 ] ||
+    die "$dsc must contain exactly one PGP signed message"
+[ "$(grep -c "^-----END PGP SIGNATURE-----$" "$work/$dsc")" -eq 1 ] ||
+    die "$dsc must contain exactly one PGP signature"
 gpgv --homedir "$work/gnupg" --keyring "$work/debian-tag2upload.asc.gpg" --output "$work/signed.dsc" "$work/$dsc" ||
     die "$dsc is not signed by the Debian tag2upload key"
 mkdir "$work/files"
 awk '/^Checksums-Sha256:/ { list = 1; next } /^[^ ]/ { list = 0 } list && NF == 3 { print $1, $3 }' "$work/signed.dsc" |
     while read -r sha256 file; do
+        [[ "$sha256" =~ ^[0-9a-f]{64}$ ]] || die "invalid sha256 in $dsc: '$sha256'"
+        [[ "$file" =~ ^[A-Za-z0-9._+-]+$ && "$file" != .* ]] || die "unsafe filename in $dsc: '$file'"
         curl -fsSL --output "$work/files/$file" "$POOL/$file"
         echo "$sha256  $work/files/$file" | sha256sum --check --quiet || die "$file does not match $dsc"
     done
@@ -61,12 +74,18 @@ gpgv --homedir "$work/gnupg" --keyring "$work/openssh-release.asc.gpg" "$work/$t
     die "$tarball is not signed by the OpenSSH release key"
 mkdir "$work/upstream" "$work/debian"
 tar -xf "$work/$tarball" -C "$work/upstream"
-tar -xf "$work/files/openssh_$upstream.orig.tar."* -C "$work/debian"
+orig=()
+for f in "$work/files/openssh_$upstream.orig.tar."*; do
+    [[ -e "$f" && "$f" != *.asc ]] && orig+=("$f")
+done
+[ "${#orig[@]}" -eq 1 ] || die "expected one orig tarball for $upstream, found ${#orig[@]}"
+tar -xf "${orig[0]}" -C "$work/debian"
 diff -r "$work/upstream" "$work/debian" >&2 || die "Debian's orig tarball differs from $tarball"
 
 dsc_sha1=$(sha1sum "$work/$dsc" | cut -d' ' -f1)
 snapshot=$(curl -fsSL "https://snapshot.debian.org/mr/file/$dsc_sha1/info" |
     jq -er '[.result[] | select(.archive_name == "debian") | .first_seen] | min')
+[[ "$snapshot" =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || die "not a Debian snapshot timestamp: '$snapshot'"
 
 cat > "$pins" <<EOF
 # The Debian OpenSSH source package this profile builds and installs.
