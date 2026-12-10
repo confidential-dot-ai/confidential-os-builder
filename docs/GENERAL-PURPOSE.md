@@ -16,7 +16,8 @@ the hardened base and the serial-autologin `dev` profile.
 - Key-only SSH, including the launch-bound `opkeydata` public-key bundle.
 - CPU attestation from `attest`; GPU attestation from `attest-gpu`. The attest
   port (8400) takes a nonce only and answers with the SSH host keys and a
-  quote over both; `attestation-api` itself listens on `127.0.0.1:8401`. See
+  quote over both, and on request the GPU evidence, which the quote then
+  covers too; `attestation-api` itself listens on `127.0.0.1:8401`. See
   [SSH host keys of a general-purpose guest](VERIFYING.md#ssh-host-keys-of-a-general-purpose-guest).
 - Docker bridge/host networking, DNS, forwarding and NAT. No guest egress
   allowlist or inbound firewall policy is installed. Host/provider networking

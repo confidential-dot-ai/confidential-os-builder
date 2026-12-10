@@ -291,9 +291,41 @@ A verifier:
 3. only then writes the keys to a `known_hosts` file kept for that guest and
    connects with `StrictHostKeyChecking=yes`.
 
-For a GPU image, send `"nvidia_gpu": true` as well. `attestation-api` derives
-the GPU nonce from the report data it is given, so the GPU evidence is bound
-to the same digest.
+For a GPU image, send `"nvidia_gpu": true` as well. The guest first asks
+`attestation-api` for GPU evidence over
+
+    G = SHA-384( LP("confos/nvidia-gpu-nonce/v1") || LP(nonce) )
+
+and then for a quote whose report data commits to that evidence:
+
+    SHA-384( LP("confos/ssh-host-keys+nvidia-gpu/v1") || LP(nonce) ||
+             LP(key_1) || ... || LP(key_n) || LP(SHA-384(E)) )
+
+`E` is attestation-api's answer to the GPU request, byte for byte. The answer
+carries it base64-encoded, and its `version` names the GPU layout:
+
+```json
+{
+  "version": "confos/ssh-host-keys+nvidia-gpu/v1",
+  "ssh_host_keys": ["ecdsa-sha2-nistp256 AAAA...", "ssh-ed25519 AAAA..."],
+  "nvidia_gpu_attestation": "eyJwbGF0Zm9ybSI6...",
+  "attestation": {"platform": "tdx", "evidence": {}}
+}
+```
+
+To check a GPU answer, a verifier:
+
+1. decodes `nvidia_gpu_attestation` to `E` and verifies `E` as
+   attestation-api evidence with its GPU policy, with the 48 bytes of `G`
+   as both the expected report data and the GPU user nonce;
+2. recomputes the digest above from its own nonce, the listed keys and
+   `SHA-384(E)`, and verifies `attestation` against it, without a GPU
+   policy, as for an answer without GPU evidence;
+3. only then trusts the keys and the GPU evidence.
+
+The GPU evidence counts as this guest's only through the second quote's
+commitment to `SHA-384(E)`; checking the GPU nonce alone does not establish
+that.
 
 The endpoint refuses every other field, `report_data` included. Nobody
 outside the guest chooses what one of its quotes covers, so a quote over a

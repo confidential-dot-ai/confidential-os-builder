@@ -13,6 +13,14 @@ SSH wire encoding of the i-th key the answer lists: the base64 field of its
 line, decoded. The quote itself comes from attestation-api, which this
 profile binds to loopback, so nothing outside the guest chooses what a quote
 covers. docs/VERIFYING.md says what a verifier checks.
+
+With "nvidia_gpu": true, the GPU evidence comes first, from a request whose
+report data is SHA-384( LP("confos/nvidia-gpu-nonce/v1") || LP(nonce) ). The
+answer returns that evidence byte for byte, and the quote commits to it too:
+
+    report_data = SHA-384( LP("confos/ssh-host-keys+nvidia-gpu/v1") ||
+                           LP(nonce) || LP(key_1) || ... || LP(key_n) ||
+                           LP(SHA-384(gpu_evidence)) )
 """
 
 import argparse
@@ -30,6 +38,8 @@ import urllib.error
 import urllib.request
 
 LABEL = b"confos/ssh-host-keys/v1"
+GPU_LABEL = b"confos/ssh-host-keys+nvidia-gpu/v1"
+GPU_NONCE_LABEL = b"confos/nvidia-gpu-nonce/v1"
 NONCE_BYTES = 32
 # A request is a nonce and one flag; anything near this size is not one.
 MAX_BODY_BYTES = 1024
@@ -69,14 +79,24 @@ def lp(field: bytes) -> bytes:
     return struct.pack(">I", len(field)) + field
 
 
-def report_data(nonce: bytes, key_blobs: list[bytes]) -> bytes:
-    """The 48 bytes a quote for this nonce and these keys commits to."""
+def report_data(nonce: bytes, key_blobs: list[bytes], gpu_evidence: bytes | None = None) -> bytes:
+    """The 48 bytes a quote for this nonce, these keys and, if given, this
+    GPU evidence commits to."""
     if len(nonce) != NONCE_BYTES:
         raise ValueError(f"nonce must be {NONCE_BYTES} bytes, got {len(nonce)}")
     if not key_blobs:
         raise ValueError("no host key to commit to")
-    encoded = lp(LABEL) + lp(nonce) + b"".join(lp(blob) for blob in key_blobs)
+    label = LABEL if gpu_evidence is None else GPU_LABEL
+    encoded = lp(label) + lp(nonce) + b"".join(lp(blob) for blob in key_blobs)
+    if gpu_evidence is not None:
+        encoded += lp(hashlib.sha384(gpu_evidence).digest())
     return hashlib.sha384(encoded).digest()
+
+
+def gpu_report_data(nonce: bytes) -> bytes:
+    """The report data of the request for GPU evidence, from which
+    attestation-api derives the GPU nonce."""
+    return hashlib.sha384(lp(GPU_NONCE_LABEL) + lp(nonce)).digest()
 
 
 def read_host_keys(pattern: str) -> list[tuple[str, bytes]]:
@@ -200,20 +220,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         try:
             keys = read_host_keys(self.server.host_keys)
-            attestation = self.quote(report_data(nonce, [blob for _, blob in keys]), gpu)
+            # The quote commits to the GPU evidence, so that comes first.
+            gpu_evidence = self.gpu_evidence(nonce) if gpu else None
+            digest = report_data(nonce, [blob for _, blob in keys], gpu_evidence)
+            attestation = parse_evidence(self.quote(digest, False))
         except Unavailable as err:
             self.log_error("attestation unavailable: %s", err)
             self.answer(502, {"error": "could not obtain attestation evidence"})
             return
         finally:
             self.server.quotes.release()
-        self.answer(200, {
-            "version": LABEL.decode("ascii"),
+        answer = {
+            "version": (LABEL if gpu_evidence is None else GPU_LABEL).decode("ascii"),
             "ssh_host_keys": [line for line, _ in keys],
-            "attestation": attestation,
-        })
+        }
+        if gpu_evidence is not None:
+            answer["nvidia_gpu_attestation"] = base64.b64encode(gpu_evidence).decode("ascii")
+        answer["attestation"] = attestation
+        self.answer(200, answer)
 
-    def quote(self, digest: bytes, gpu: bool):
+    def gpu_evidence(self, nonce: bytes) -> bytes:
+        """attestation-api's answer with GPU evidence for this nonce, byte for byte."""
+        evidence = self.quote(gpu_report_data(nonce), True)
+        if "nvidia_gpu" not in parse_evidence(evidence):
+            raise Unavailable("attestation-api answered without GPU evidence")
+        return evidence
+
+    def quote(self, digest: bytes, gpu: bool) -> bytes:
         """attestation-api's answer for this report data, as it gave it."""
         body = {"report_data": base64.b64encode(digest).decode("ascii")}
         if gpu:
@@ -227,7 +260,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 evidence = response.read(MAX_EVIDENCE_BYTES + 1)
                 if len(evidence) > MAX_EVIDENCE_BYTES:
                     raise Unavailable("attestation-api evidence exceeds the response limit")
-                return json.loads(evidence)
+                return evidence
         except urllib.error.HTTPError as err:
             try:
                 raise Unavailable(f"attestation-api answered {err.code}: {err.read(512)!r}") from err
@@ -246,6 +279,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(data)
+
+
+def parse_evidence(evidence: bytes) -> dict:
+    try:
+        parsed = json.loads(evidence)
+    except ValueError as err:
+        raise Unavailable(f"attestation-api: {err}") from err
+    if not isinstance(parsed, dict):
+        raise Unavailable("attestation-api answered with something other than an object")
+    return parsed
 
 
 class Server(http.server.ThreadingHTTPServer):
