@@ -120,7 +120,8 @@ debugging. Its measurement differs from production, so verifiers cannot
 mistake one for the other.
 
 If a deployment requires SSH, `--profile ssh` bakes `openssh-server` into
-the measured root. Host keys are omitted for reproducibility and regenerated
+the measured root, built from a pinned Debian source package (see
+[Reproducibility](REPRODUCIBILITY.md#openssh)). Host keys are omitted for reproducibility and regenerated
 on first boot in the unattested `/etc/ssh` state overlay. Because the
 read-only account database prevents runtime user creation, bake the account
 and authorized keys with `--extra`. Production workloads should otherwise

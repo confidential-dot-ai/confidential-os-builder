@@ -1,0 +1,7 @@
+# The Debian OpenSSH source package this profile builds and installs.
+# .github/scripts/openssh-source writes this file after checking signatures;
+# the .dsc pins every other source file by SHA-256.
+OPENSSH_DEBIAN_VERSION=1:10.6p2-1
+OPENSSH_DSC_SHA256=06bd15f83361804d3061732039b8117dfd53d209db2073356592d647b658fa49
+OPENSSH_SNAPSHOT=20261105T203824Z
+OPENSSH_VERSION=1:10.6p2-1~confos1

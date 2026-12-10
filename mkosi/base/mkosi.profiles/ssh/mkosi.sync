@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Fetches the pinned OpenSSH source package for mkosi.build.chroot, which
+# runs without network. dpkg-source checks the files against the .dsc again.
+set -euo pipefail
+
+source "$SRCDIR/mkosi.profiles/ssh/openssh.version"
+dest="$SRCDIR/mkosi.local/openssh"
+bases=(
+    https://deb.debian.org/debian/pool/main/o/openssh
+    "https://snapshot.debian.org/archive/debian/$OPENSSH_SNAPSHOT/pool/main/o/openssh"
+)
+
+fetch() { # <file> <sha256>
+    if [[ ! "$1" =~ ^[A-Za-z0-9._+-]+$ || "$1" == .* ]]; then
+        echo "ssh: refusing unsafe filename '$1'" >&2
+        return 1
+    fi
+    if [[ ! "$2" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "ssh: refusing invalid sha256 '$2' for $1" >&2
+        return 1
+    fi
+    for base in "${bases[@]}"; do
+        if curl -fsSL --retry 3 --output "$dest/$1" "$base/$1" &&
+            echo "$2  $dest/$1" | sha256sum --check --quiet; then
+            return 0
+        fi
+    done
+    echo "ssh: no source served $1 with SHA-256 $2" >&2
+    return 1
+}
+
+rm -rf "$dest"
+mkdir -p "$dest"
+dsc="openssh_${OPENSSH_DEBIAN_VERSION#*:}.dsc"
+fetch "$dsc" "$OPENSSH_DSC_SHA256"
+# The tools tree has no awk; the .dsc lists "<sha256> <size> <file>" lines.
+in_signed=false
+listed=false
+while IFS= read -r line; do
+    case "$line" in
+    "-----BEGIN PGP SIGNED MESSAGE-----") in_signed=true; listed=false ;;
+    "-----BEGIN PGP SIGNATURE-----") break ;;
+    Checksums-Sha256:*) if $in_signed; then listed=true; fi ;;
+    " "*) if $listed; then read -r sha256 _ file <<< "$line" && fetch "$file" "$sha256"; fi ;;
+    *) listed=false ;;
+    esac
+done < "$dest/$dsc"

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Builds the pinned Debian OpenSSH source against this image's release.
+# VolatilePackages= then installs the result from $PACKAGEDIR.
+set -euo pipefail
+
+source "$SRCDIR/mkosi.profiles/ssh/openssh.version"
+# A fixed build path keeps the binaries reproducible.
+work=/var/tmp/confos-openssh
+rm -rf "$work"
+mkdir "$work"
+dpkg-source --extract "$SRCDIR/mkosi.local/openssh/openssh_${OPENSSH_DEBIAN_VERSION#*:}.dsc" "$work/openssh"
+cd "$work/openssh"
+
+# The local version keeps this build apart from any Debian or Ubuntu binary.
+# It reuses Debian's date so the build stays reproducible.
+{
+    printf 'openssh (%s) %s; urgency=medium\n\n' "$OPENSSH_VERSION" "$RELEASE"
+    printf '  * Rebuild of Debian %s for confos on %s.\n\n' "$OPENSSH_DEBIAN_VERSION" "$RELEASE"
+    printf ' -- confos build <root@localhost>  %s\n\n' "$(dpkg-parsechangelog --show-field Date)"
+    cat debian/changelog
+} > debian/changelog.confos
+mv debian/changelog.confos debian/changelog
+
+export TZ=UTC
+export LC_ALL=C.UTF-8
+export DEB_BUILD_PROFILES="pkg.openssh.nognome noudeb nocheck"
+export DEB_BUILD_OPTIONS="nocheck parallel=$(nproc)"
+dpkg-checkbuilddeps
+dpkg-buildpackage --build=binary --no-sign
+cp ../openssh-{client,common,server,sftp-server}_*.deb "$PACKAGEDIR/"

@@ -1,4 +1,4 @@
-# Watches the two measured-input pins that go stale silently and opens the
+# Watches the measured-input pins that go stale silently and opens the
 # bump PR for review — never merges: every bump here rolls measurements, so
 # a human owns the merge (docs/VERSIONING.md). Born from 6.16 going EOL on
 # kernel.org unnoticed: no backports reached kernel/version for weeks and
@@ -12,7 +12,7 @@ name: pin watch
 
 on:
   schedule:
-    - cron: "17 6 * * 1" # weekly; both steps are no-ops when nothing drifted
+    - cron: "17 6 * * 1" # weekly; every step is a no-op when nothing drifted
   workflow_dispatch: {}
 
 permissions:
@@ -198,3 +198,32 @@ jobs:
             "kernel: bump to ${latest} — stable backports on the pinned branch" \
             "Automated pin-watch bump ${LINUX_VERSION} -> ${latest}; the tarball digest comes from a signature-verified kernel.org checksum manifest using the repository-pinned checksum-autosigner key, not from hashing a download. That signature authenticates kernel.org mirror checksum metadata; it is not a developer tarball signature. Rolls measurements; if CI's kernel-config drift gate trips, regenerate the snapshot lockfile in this PR before merging. The build refuses the new version until kernel/patches/0001-acpi-trusted-aml.patch is re-audited against it and its Linux-Version trailer updated (docs/KERNEL_CONFIGURATION.md)." \
             kernel/version
+
+      - name: OpenSSH — new Debian upload
+        # The ssh profile builds Debian's OpenSSH source, so snapshot bumps
+        # do not reach it. The script checks the Debian and upstream
+        # signatures before it rewrites the pin. Runs even when the kernel
+        # step fails red on an EOL branch.
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ steps.pin-watch-app-token.outputs.token || github.token }}
+        run: |
+          set -euo pipefail
+          source /tmp/open_pr
+          pins=mkosi/base/mkosi.profiles/ssh/openssh.version
+          current=$(sed -n 's/^OPENSSH_DEBIAN_VERSION=//p' "$pins")
+          .github/scripts/openssh-source
+          latest=$(sed -n 's/^OPENSSH_DEBIAN_VERSION=//p' "$pins")
+          if dpkg --compare-versions "$latest" eq "$current"; then
+            git restore -- "$pins"
+            exit 0
+          fi
+          if ! dpkg --compare-versions "$latest" gt "$current"; then
+            echo "::error::refusing non-forward OpenSSH update ${current} -> ${latest}" >&2
+            exit 1
+          fi
+          open_pr "pin-watch/openssh-${latest#1:}" \
+            "pin-watch/openssh" \
+            "ssh: build OpenSSH ${latest} from Debian" \
+            "Automated pin-watch bump ${current} -> ${latest}. The .dsc is signed by the Debian tag2upload key and its orig tarball matches the signed upstream release. Before merging, review the debian/ diff and changelog as described in docs/REPRODUCIBILITY.md#openssh (and .github/keys/README.md). Rolls measurements of every image with the ssh profile. If the image build fails, check debian/control for new build dependencies." \
+            "$pins"

@@ -280,6 +280,61 @@ printf '%s %s %s %s\\n' "$NCCL_NVLS_ENABLE" "$NCCL_CUMEM_HOST_ENABLE" "$NCCL_ENV
             self.assertIn("OutputDirectory=mkosi.output", (ROOT / "mkosi" / tree / "mkosi.conf").read_text())
 
 
+class SshProfileTests(unittest.TestCase):
+    SSH = ROOT / "mkosi/base/mkosi.profiles/ssh"
+    PQ_KEX = "mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com"
+
+    @staticmethod
+    def kex(path):
+        return [line.split()[1] for line in path.read_text().splitlines() if line.startswith("KexAlgorithms ")]
+
+    def test_openssh_comes_from_the_pinned_debian_source(self):
+        lines = [line for line in (self.SSH / "openssh.version").read_text().splitlines()
+                 if line and not line.startswith("#")]
+        pins = {}
+        for line in lines:
+            self.assertIn("=", line)
+            key, value = line.split("=", 1)
+            self.assertNotIn(key, pins)
+            pins[key] = value
+        self.assertEqual(
+            set(pins),
+            {"OPENSSH_DEBIAN_VERSION", "OPENSSH_DSC_SHA256", "OPENSSH_SNAPSHOT", "OPENSSH_VERSION"},
+        )
+        self.assertRegex(pins["OPENSSH_DEBIAN_VERSION"], r"^1:[0-9.]+p[0-9]+-[0-9.]+$")
+        self.assertRegex(pins["OPENSSH_DSC_SHA256"], r"^[0-9a-f]{64}$")
+        self.assertRegex(pins["OPENSSH_SNAPSHOT"], r"^[0-9]{8}T[0-9]{6}Z$")
+        self.assertEqual(pins["OPENSSH_VERSION"], pins["OPENSSH_DEBIAN_VERSION"] + "~confos1")
+        conf = (self.SSH / "mkosi.conf").read_text()
+        self.assertNotIn("\nPackages=", conf)
+        self.assertIn("VolatilePackages=\n    openssh-client\n    openssh-server\n", conf)
+        self.assertNotIn("WithNetwork=", conf)
+        for script in (self.SSH / "mkosi.sync", self.SSH / "mkosi.build.chroot", self.SSH / "mkosi.postinst.chroot",
+                       ROOT / ".github/scripts/openssh-source"):
+            with self.subTest(script=script.name):
+                self.assertEqual(subprocess.run(["bash", "-n", str(script)], timeout=30).returncode, 0)
+        self.assertIn('"$OPENSSH_VERSION"', (self.SSH / "mkosi.postinst.chroot").read_text())
+
+    def test_key_exchange_is_post_quantum_except_on_customer_images(self):
+        strict = self.SSH / "mkosi.extra/etc/ssh/sshd_config.d/50-pq-kex.conf"
+        self.assertEqual(self.kex(strict), [self.PQ_KEX])
+        # sshd keeps the first value it reads, in file-name order.
+        customer = COMMON_EXTRA / "etc/ssh/sshd_config.d/40-pq-kex.conf"
+        self.assertLess(customer.name, strict.name)
+        [algorithms] = self.kex(customer)
+        self.assertTrue(algorithms.startswith(self.PQ_KEX + ","))
+        self.assertIn("curve25519-sha256", algorithms.split(","))
+
+    def test_host_keys_keep_the_types_verifiers_accept(self):
+        unit = (COMMON_EXTRA / "usr/lib/systemd/system/general-purpose-ssh-host-keys.service").read_text()
+        commands = [line for line in unit.splitlines() if line.startswith("ExecStart=")]
+        expected = [
+            f"ExecStart=/bin/sh -c '[ -f /etc/ssh/ssh_host_{kind}_key ] || exec /usr/bin/ssh-keygen -q -t {kind} -N \"\" -f /etc/ssh/ssh_host_{kind}_key'"
+            for kind in ("rsa", "ecdsa", "ed25519")
+        ]
+        self.assertEqual(commands, expected)
+
+
 class GpuModuleLatchTests(unittest.TestCase):
     def test_logins_and_workloads_wait_for_the_latch(self):
         gpu = ROOT / "mkosi/base/mkosi.profiles/gpu/mkosi.extra"

@@ -5,7 +5,12 @@ Before=ssh.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/ssh-keygen -A
+# Not ssh-keygen -A: it also makes an ssh-mldsa44-ed25519 key, which the
+# attestation answer would list and current verifiers reject. Guard each key
+# so a partial /etc/ssh state does not prompt to overwrite an existing key.
+ExecStart=/bin/sh -c '[ -f /etc/ssh/ssh_host_rsa_key ] || exec /usr/bin/ssh-keygen -q -t rsa -N "" -f /etc/ssh/ssh_host_rsa_key'
+ExecStart=/bin/sh -c '[ -f /etc/ssh/ssh_host_ecdsa_key ] || exec /usr/bin/ssh-keygen -q -t ecdsa -N "" -f /etc/ssh/ssh_host_ecdsa_key'
+ExecStart=/bin/sh -c '[ -f /etc/ssh/ssh_host_ed25519_key ] || exec /usr/bin/ssh-keygen -q -t ed25519 -N "" -f /etc/ssh/ssh_host_ed25519_key'
 
 [Install]
 WantedBy=multi-user.target
