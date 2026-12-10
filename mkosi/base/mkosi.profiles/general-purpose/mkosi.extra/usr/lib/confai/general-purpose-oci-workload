@@ -10,8 +10,9 @@ HOSTDATA) may carry, besides OpenSSH key lines, one line
 sshd reads `#` lines as comments. The JSON object names the image by digest
 and may add "command" (a list of strings, the arguments after the image),
 "env" (an object of strings) and "docker" (true or false). With "docker"
-true the container gets the guest's Docker socket and the socket's group,
-which is root in the guest: it can start containers with any device or mount. Because the line
+true the container gets the guest's Docker socket and the socket's group.
+Access to the socket is guest-root-equivalent: through it the container can
+start others with any device or mount. Because the line
 sits in the bound file, a verifier that checks the launch binding has checked
 the workload, and that grant, too.
 
@@ -128,7 +129,11 @@ def start(spec, docker_bin, gpu_cdi_spec, docker_socket):
         run += ["--device", "nvidia.com/gpu=all"]
     if spec["docker"]:
         # The socket is root:docker 0660, and an image may run as any user.
-        run += ["--volume", f"{docker_socket}:{docker_socket}", "--group-add", str(os.stat(docker_socket).st_gid)]
+        try:
+            gid = os.stat(docker_socket).st_gid
+        except OSError as e:
+            raise Invalid(f"the workload asks for the Docker socket, and {docker_socket} cannot be read: {e.strerror}") from None
+        run += ["--volume", f"{docker_socket}:{docker_socket}", "--group-add", str(gid)]
     for name, value in sorted(spec["env"].items()):
         run += ["--env", f"{name}={value}"]
     run += ["--", spec["image"], *spec["command"]]
@@ -147,15 +152,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         spec = workload(args.pubkey)
+        if spec is None:
+            return 0
+        if args.step == "prepare":
+            prepare(args.daemon_json)
+        else:
+            start(spec, args.docker, args.gpu_cdi_spec, args.docker_socket)
     except Invalid as e:
         print(f"general-purpose-oci-workload: {e}", file=sys.stderr)
         return 1
-    if spec is None:
-        return 0
-    if args.step == "prepare":
-        prepare(args.daemon_json)
-    else:
-        start(spec, args.docker, args.gpu_cdi_spec, args.docker_socket)
     return 0
 
 

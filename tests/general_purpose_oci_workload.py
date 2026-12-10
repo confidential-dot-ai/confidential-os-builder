@@ -96,6 +96,15 @@ class RunnerTests(unittest.TestCase):
             "run --detach --name confos-workload --network host --restart unless-stopped"
             f" --volume {self.socket}:{self.socket} --group-add {self.socket.stat().st_gid} --env A=1 -- " + IMAGE)
 
+    def test_a_missing_docker_socket_fails_the_unit_and_says_so(self):
+        self.socket.unlink()
+        self.bundle({"image": IMAGE, "docker": True})
+        result = self.run_step("start")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(str(self.socket), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(any(call.startswith("run ") for call in self.docker_calls()))
+
     def test_a_failed_pull_fails_the_unit(self):
         (self.dir / "pull-fails").touch()
         self.bundle({"image": IMAGE})

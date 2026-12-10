@@ -141,6 +141,12 @@ line to the `pubkey` file of the `opkeydata` disk, after any SSH key lines:
 # confos-oci-workload/v1 {"image":"ghcr.io/org/app@sha256:<64 hex>","command":["serve"],"env":{"PORT":"8080"}}
 ```
 
+A workload that manages containers adds the field inside the same object:
+
+```text
+# confos-oci-workload/v1 {"image":"ghcr.io/org/builder@sha256:<64 hex>","docker":true}
+```
+
 `image` is required and names the image by registry, repository and digest;
 a tag alone is refused. `command` (arguments after the image) and `env` are
 optional. sshd reads the line as a comment, and the file may hold no SSH key
@@ -148,9 +154,9 @@ at all, in which case nobody can log in.
 
 `"docker": true` mounts the guest's Docker socket into the container and adds
 the socket's group to it, so an image that runs as another user than root can
-use it too. It is for a workload that builds images or starts other containers. The socket is root
-in the guest: through it the container can start another with any device,
-such as the TEE's quote device, or any mount. Leave it out for a workload that
+use it too. It is for a workload that builds images or starts other containers. Access to the socket
+is guest-root-equivalent: through it the container can start another with any
+device, such as the TEE's quote device, or any mount. Leave it out for a workload that
 only serves. The field is part of the bound line, so a verifier that checks
 the line knows whether the workload was given it.
 
@@ -202,3 +208,9 @@ Test a digest-pinned GPU container through CDI, Docker bridge DNS/HTTPS, a
 package install and small Git/PyPI downloads. Reprovision with the retained
 data PVC and repeat. CI tests configuration and mocked GPU counts; it does not
 replace 2-GPU and 8-GPU hardware acceptance runs.
+
+For a release that carries the `docker` field of [OCI workloads](#oci-workloads),
+also boot a candidate with `"docker": true` and an image that runs as another
+user than root, and check from that container that the socket is mounted,
+that `docker version` answers, and that a container it starts runs. CI checks
+only the `docker run` arguments.
