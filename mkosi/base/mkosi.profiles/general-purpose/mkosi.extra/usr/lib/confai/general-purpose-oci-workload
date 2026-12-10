@@ -8,9 +8,12 @@ HOSTDATA) may carry, besides OpenSSH key lines, one line
     # confos-oci-workload/v1 {"image":"<registry>/<repository>@sha256:<64 hex>"}
 
 sshd reads `#` lines as comments. The JSON object names the image by digest
-and may add "command" (a list of strings, the arguments after the image)
-and "env" (an object of strings). Because the line sits in the bound file, a
-verifier that checks the launch binding has checked the workload too.
+and may add "command" (a list of strings, the arguments after the image),
+"env" (an object of strings) and "docker" (true or false). With "docker"
+true the container gets the guest's Docker socket, which is root in the
+guest: it can start containers with any device or mount. Because the line
+sits in the bound file, a verifier that checks the launch binding has checked
+the workload, and that grant, too.
 
 Without the line this does nothing, and the guest is the usual
 general-purpose environment. With it:
@@ -39,6 +42,7 @@ MARKER = "# confos-oci-workload/v1 "
 CONTAINER = "confos-workload"
 DATA_ROOT = "/var/lib/docker-scratch"
 GPU_CDI_SPEC = "/var/run/cdi/nvidia.yaml"
+DOCKER_SOCKET = "/var/run/docker.sock"
 # A registry host (with a dot, a port or localhost), a lowercase repository
 # path, and a digest. A tag is never enough: the digest is what is bound.
 REFERENCE = re.compile(
@@ -70,8 +74,8 @@ def workload(pubkey_path):
         spec = json.loads(found[0])
     except json.JSONDecodeError as e:
         raise Invalid(f"the workload line is not JSON: {e}") from None
-    if not isinstance(spec, dict) or set(spec) - {"image", "command", "env"}:
-        raise Invalid("the workload is an object of image, command and env")
+    if not isinstance(spec, dict) or set(spec) - {"image", "command", "env", "docker"}:
+        raise Invalid("the workload is an object of image, command, env and docker")
     image = spec.get("image")
     if not isinstance(image, str) or not REFERENCE.fullmatch(image):
         raise Invalid("the workload image must be <registry>/<repository>@sha256:<digest>")
@@ -84,7 +88,10 @@ def workload(pubkey_path):
         for k, v in env.items()
     ):
         raise Invalid("the workload env must map variable names to strings")
-    return {"image": image, "command": command, "env": env}
+    use_docker = spec.get("docker", False)
+    if not isinstance(use_docker, bool):
+        raise Invalid("the workload docker must be true or false")
+    return {"image": image, "command": command, "env": env, "docker": use_docker}
 
 
 def prepare(daemon_json):
@@ -119,6 +126,8 @@ def start(spec, docker_bin, gpu_cdi_spec):
     run = ["run", "--detach", "--name", CONTAINER, "--network", "host", "--restart", "unless-stopped"]
     if os.path.exists(gpu_cdi_spec):
         run += ["--device", "nvidia.com/gpu=all"]
+    if spec["docker"]:
+        run += ["--volume", f"{DOCKER_SOCKET}:{DOCKER_SOCKET}"]
     for name, value in sorted(spec["env"].items()):
         run += ["--env", f"{name}={value}"]
     run += ["--", spec["image"], *spec["command"]]

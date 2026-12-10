@@ -81,6 +81,18 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.run_step("start").returncode, 0)
         self.assertIn("--device nvidia.com/gpu=all", self.docker_calls()[-1])
 
+    def test_start_gives_the_docker_socket_only_when_the_line_asks(self):
+        for workload in ({"image": IMAGE}, {"image": IMAGE, "docker": False}):
+            self.bundle(workload)
+            self.assertEqual(self.run_step("start").returncode, 0)
+            self.assertNotIn("docker.sock", self.docker_calls()[-1])
+        self.bundle({"image": IMAGE, "docker": True, "env": {"A": "1"}})
+        self.assertEqual(self.run_step("start").returncode, 0)
+        self.assertEqual(
+            self.docker_calls()[-1],
+            "run --detach --name confos-workload --network host --restart unless-stopped"
+            " --volume /var/run/docker.sock:/var/run/docker.sock --env A=1 -- " + IMAGE)
+
     def test_a_failed_pull_fails_the_unit(self):
         (self.dir / "pull-fails").touch()
         self.bundle({"image": IMAGE})
@@ -96,6 +108,8 @@ class RunnerTests(unittest.TestCase):
             {"image": IMAGE, "command": "serve"},
             {"image": IMAGE, "env": {"1A": "x"}},
             {"image": IMAGE, "privileged": True},
+            {"image": IMAGE, "docker": "true"},
+            {"image": IMAGE, "docker": 1},
             "not json",
         ]
         for workload in bad:
