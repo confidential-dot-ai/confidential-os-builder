@@ -163,7 +163,11 @@ When a verifier follows [VERIFYING.md](VERIFYING.md) and the checks pass:
   compromised workload can request quotes with its own `REPORT_DATA` (on
   SEV-SNP its bytes land inside the measurement-register commitment unless
   the image sets `snp_measurement_registers=off`) but can neither forge the
-  launch state nor rewind an RTMR or measurement-register extend.
+  launch state nor rewind an RTMR or measurement-register extend. The two
+  registers differ once the guest kernel is compromised: the TDX module
+  holds the RTMRs, so they stay extend-only, while the guest kernel holds
+  the SEV-SNP measurement registers, so code running in that kernel can
+  rewrite them and their log.
 - **`--profile dev` changes the measurement** — this is the feature. A dev
   image can never silently pass verification as a production image.
 

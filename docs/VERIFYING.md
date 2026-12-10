@@ -129,6 +129,12 @@ first `H` entries of the log from zero registers, recomputes the hash with its
 own nonce, and compares. Registers start at zero and extend as
 `R[i] = SHA-384(R[i] ‖ d)`.
 
+The guest kernel holds the registers and writes the commitment. The replayed
+history is therefore as trustworthy as that kernel: it stands against guest
+root, and falls to code that runs in the kernel, which can rewrite the
+registers and the log. A TDX RTMR does not have this limit, so do not treat
+the two as equivalent.
+
 An image whose verifiers do not check the commitment yet sets
 `KernelCommandLine=snp_measurement_registers=off` in its profile (mkosi
 appends it to the base command line). Reports then carry the caller's bytes
