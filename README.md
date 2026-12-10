@@ -207,7 +207,8 @@ Undeclared paths—including `/usr` and most of `/etc` in hardened
 profiles—remain read-only. The opt-in [general-purpose profiles](docs/GENERAL-PURPOSE.md)
 also overlays `/boot`, `/etc`, `/opt` and `/usr`; runtime changes are not
 launch-measured. Its persistent `user-data` disk is separate from this
-ephemeral encrypted scratch mechanism.
+ephemeral encrypted scratch mechanism: the tenant supplies its key over SSH
+after each boot.
 
 The disk is **ephemeral**: the initrd rekeys and reformats it on every boot.
 Under SNP or TDX, guest-memory protection hides the ephemeral key, so the host

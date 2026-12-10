@@ -70,15 +70,15 @@ different image is not acceptance of these bytes.
 | Rootful Docker/containerd/runc installed and enabled | Docker socket access is guest-root-equivalent. Do not give untrusted users that access or expose an unauthenticated TCP daemon. Containers share the guest kernel and are not separate confidential domains. Default OCI seccomp/capability restrictions are not disabled by this profile. No claim is made of an additional AppArmor/SELinux container policy. |
 | Package metadata, Git, Python and compilers retained | More binaries and dependencies to patch, plus intentional arbitrary runtime software installation. Builds/downloads must be trusted by the guest administrator; their bytes are not covered by the boot image's manifest. |
 | Docker bridge, NAT and published ports; networkd leaves Docker links unmanaged | No egress allowlist or inbound application firewall is added. No existing base allowlist is removed. Host/KubeVirt routing still controls reachability. TLS, API authentication and exposure policy remain operator/application responsibilities. |
-| `user-data` ext4 disk mounted by label; Docker/containerd roots moved there | Data persists only if the disk/PVC is retained. The profile provides **no encryption or integrity protection** for this disk; an untrusted host can read or modify layers, weights and configuration. Recovery and attestation do not authenticate its contents. Use separately designed storage protection for secrets or sensitive data. |
-| Optional launch-bound OCI workload (`general-purpose-oci-workload`) | A `# confos-oci-workload/v1` line in the bound `pubkey` bundle makes the guest pull that image by digest and run it on the host network, with Docker's data root moved to encrypted scratch for that boot. Without the line nothing changes. The line is bound with the bundle; env values are host-visible. See [OCI workloads](../../../../docs/GENERAL-PURPOSE.md#oci-workloads). |
+| `user-data` disk (serial `user-data`, virtio-scsi or virtio-blk) encrypted with a tenant key; Docker/containerd roots moved there | Data persists only if the disk is retained. After each boot the tenant verifies the quote and SSH host keys, then supplies the key over SSH (`confos-user-data unlock`); until then the disk stays closed and containerd and Docker stay down. LUKS2 aes-xts-plain64 hides the contents from the host but adds **no integrity protection**: the host can corrupt or roll back sectors undetected. The image never mounts an unencrypted user-data disk. See [Persistent user-data](../../../../docs/GENERAL-PURPOSE.md#persistent-user-data). |
+| Optional launch-bound OCI workload (`general-purpose-oci-workload`) | A `# confos-oci-workload/v1` line in the bound `pubkey` bundle makes the guest pull that image by digest and run it on the host network, with the Docker and containerd roots moved to encrypted scratch for that boot, so it runs with user-data locked or absent. Without the line nothing changes. The line is bound with the bundle; env values are host-visible. See [OCI workloads](../../../../docs/GENERAL-PURPOSE.md#oci-workloads). |
 | `attestation-api` on loopback (`127.0.0.1:8401`); `general-purpose-attest` on the attest port (8400) | A caller outside the guest gets a quote over its own nonce and the guest's SSH host keys, never over bytes it chose, so a quote over a host key can only come from the guest that holds it. Software inside the guest uses `attestation-api` on loopback as before. The endpoint is part of the measured image at launch; guest root can change or stop it afterwards, like any other service. |
 | Operator-key SSH plus root public-key login, ephemeral host keys | Administrators can change SSH configuration after boot. Password and keyboard-interactive authentication start disabled; no serial autologin is added. Verify host keys after replacement. Attested operator-key binding identifies the launch bundle, not the current mutable SSH daemon policy. |
 
 All ephemeral overlays share a 2 GiB tmpfs unless an encrypted ephemeral
-scratch disk is supplied. Runtime installs do not survive a reboot. Persistent
-storage is an independent launch-stack responsibility, not a property of the
-image or a substitute for encrypted scratch.
+scratch disk is supplied. Runtime installs do not survive a reboot. The
+user-data disk is the one persistent store; attaching and retaining it is the
+launch stack's job, keying it is the tenant's.
 
 ## Protections not removed
 
@@ -102,13 +102,14 @@ those require the runtime and review gates below.
 1. Review resolved CPU/GPU configs and their dependency deltas against the
    base snapshot. Approve BPF, user namespaces, networking and io_uring explicitly.
 2. Locally boot each exact candidate; validate SSH, CPU attestation against
-   its manifest, mounted disk, apt/Git/PyPI, Docker bridge DNS/HTTPS and port
+   its manifest, user-data init and unlock, apt/Git/PyPI, Docker bridge DNS/HTTPS and port
    publishing. Do not approve a release based on static tests alone.
 3. GPU candidate: validate signed-driver load/latch, CC ON/Ready, encrypted
    multi-GPU mode, GPU attestation, CDI containers and NCCL at each supported
    allocation size. Validate the serving workload separately.
-4. Recreate a test VM with its retained test disk and repeat acceptance; do
-   not reuse or modify a customer disk. Record the exact image/manifest digests.
+4. Recreate a test VM with its retained test disk, unlock it and repeat
+   acceptance; a wrong key must fail and leave the disk locked. Do not reuse
+   or modify a customer disk. Record the exact image/manifest digests.
 5. Release only accepted CPU/GPU artifacts, identified by immutable digest,
    and complete acceptance before stable promotion or customer handoff. If
    release bytes differ from the tested candidate, validate those exact bytes.

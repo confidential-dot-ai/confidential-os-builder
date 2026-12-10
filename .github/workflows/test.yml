@@ -68,6 +68,8 @@ jobs:
                   python3 tests/verify_apt_cache.py
             - name: Boot systemd with the GPU modules latch
               run: python3 tests/gpu_modules_latch_boot.py
+            - name: Boot systemd with an encrypted user-data disk
+              run: python3 tests/general_purpose_user_data.py
 
     kernel-checksum:
         name: Test kernel.org checksum verification

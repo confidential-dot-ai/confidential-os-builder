@@ -1,0 +1,209 @@
+#!/bin/bash
+# Encrypt the persistent user-data disk with a key only the tenant holds.
+# See docs/GENERAL-PURPOSE.md#persistent-user-data.
+set -euo pipefail
+
+# The host attaches the disk with this serial, on virtio-scsi or virtio-blk.
+SERIAL=user-data
+NAME=user-data
+MAPPER=/dev/mapper/$NAME
+MOUNTPOINT=/var/lib/user-data
+# A launch-bound OCI workload keeps Docker on scratch; see
+# /usr/lib/confai/general-purpose-oci-workload.
+OCI_WORKLOAD=/run/general-purpose-oci-workload
+RUNTIME=(containerd.service docker.socket docker.service)
+# LUKS2's default header and keyslot area. Zeros here mean no header.
+HEADER_BYTES=$((16 << 20))
+MIN_KEY_BYTES=32
+MAX_KEY_BYTES=4096
+
+usage() {
+    cat <<EOF
+Usage: confos-user-data COMMAND
+
+  status          print absent, uninitialised, locked, unlocked, open or foreign
+  init [--wipe]   format the blank disk with the key on stdin, then unlock it;
+                  --wipe destroys whatever the disk holds instead of refusing
+  unlock          open the disk with the key on stdin, mount it at
+                  $MOUNTPOINT and start the container runtime
+  lock            stop the container runtime, unmount and close the disk
+
+The key is the exact bytes on stdin, $MIN_KEY_BYTES to $MAX_KEY_BYTES of them, e.g.
+  ssh root@GUEST confos-user-data unlock < user-data.key
+EOF
+}
+
+die() {
+    printf 'confos-user-data: %s\n' "$*" >&2
+    exit 1
+}
+
+# Match the serial in sysfs rather than a udev link, and refuse two matches:
+# the host picks the disks, and guessing could pick its decoy.
+find_disk() {
+    local block serial found=()
+    for block in /sys/block/*; do
+        if [[ -r $block/serial ]]; then
+            serial=$(<"$block/serial")
+        elif [[ -r $block/device/vpd_pg80 ]]; then
+            # SCSI unit serial number page: a 4-byte header, then the serial,
+            # which may be padded.
+            serial=$(tail -c +5 "$block/device/vpd_pg80" | tr -d '\0 ')
+        else
+            continue
+        fi
+        if [[ $serial == "$SERIAL" ]]; then
+            found+=("/dev/${block##*/}")
+        fi
+    done
+    ((${#found[@]} <= 1)) || die "more than one disk has serial $SERIAL: ${found[*]}"
+    DEVICE=${found[0]-}
+}
+
+state() {
+    if [[ -z $DEVICE ]]; then
+        echo absent
+    elif [[ -b $MAPPER ]]; then
+        if [[ "$(findmnt -n -o SOURCE --mountpoint "$MOUNTPOINT" || true)" == "$MAPPER" ]]; then
+            echo unlocked
+        else
+            echo open
+        fi
+    elif cryptsetup isLuks --type luks2 "$DEVICE"; then
+        echo locked
+    elif cmp -s -n "$HEADER_BYTES" "$DEVICE" /dev/zero; then
+        echo uninitialised
+    else
+        echo foreign
+    fi
+}
+
+# The key goes to a file on /run, which is RAM, so cryptsetup can read it
+# more than once and it stays out of argv and the environment.
+read_key() {
+    [[ ! -t 0 ]] || die "pipe the key on stdin, e.g. confos-user-data unlock < user-data.key"
+    workdir=$(mktemp -d /run/confos-user-data.XXXXXX)
+    trap 'rm -rf "$workdir"' EXIT
+    key=$workdir/key
+    head -c $((MAX_KEY_BYTES + 1)) > "$key"
+    local size
+    size=$(stat -c %s "$key")
+    ((size >= MIN_KEY_BYTES && size <= MAX_KEY_BYTES)) ||
+        die "the key must be $MIN_KEY_BYTES to $MAX_KEY_BYTES bytes, got $size"
+}
+
+# The host can rewrite the disk at any time, so check a copy of the header in
+# RAM and open with that copy. A header the host wrote could otherwise use
+# cipher_null, whose keyslot opens with any key and gives the host the volume
+# key, and allow-discards would show the host which blocks are free.
+open_disk() {
+    local header=$workdir/header
+    cryptsetup luksHeaderBackup --batch-mode "$DEVICE" --header-backup-file "$header"
+    cryptsetup luksDump --dump-json-metadata "$header" | jq -e '
+        (.segments | length) == 1
+        and ([.segments[] | select(.type == "crypt" and .encryption == "aes-xts-plain64" and (has("integrity") | not))] | length) == 1
+        and (.keyslots | length) >= 1
+        and all(.keyslots[]; .type == "luks2" and .key_size == 64 and .area.encryption == "aes-xts-plain64")
+        and ((.config.requirements // {}) | length) == 0
+        and ((.config.flags // []) | length) == 0
+    ' >/dev/null || die "refusing a LUKS2 header that is not aes-xts-plain64 with 512-bit keys"
+    cryptsetup open --type luks2 --header "$header" --key-file "$key" "$DEVICE" "$NAME" ||
+        die "could not open the disk: wrong key, or a header this key did not make"
+    local status
+    status=$(cryptsetup status "$NAME")
+    if ! grep -qE '^ +cipher: +aes-xts-plain64$' <<<"$status" || ! grep -qE '^ +keysize: +512 \[?bits\]?$' <<<"$status"; then
+        cryptsetup close "$NAME"
+        die "the opened mapping is not aes-xts-plain64 with a 512-bit key"
+    fi
+}
+
+mount_disk() {
+    if ! mount -t ext4 "$MAPPER" "$MOUNTPOINT"; then
+        cryptsetup close "$NAME"
+        die "could not mount the opened disk; it is closed again"
+    fi
+    if [[ ! -e $OCI_WORKLOAD ]]; then
+        systemctl start "${RUNTIME[@]}"
+    fi
+    echo "user-data unlocked at $MOUNTPOINT"
+}
+
+init() {
+    local wipe=
+    case "${1-}" in
+        "") ;;
+        --wipe) wipe=1 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+    local current
+    current=$(state)
+    case "$current" in
+        uninitialised) ;;
+        locked | foreign)
+            [[ -n $wipe ]] || die "the disk is $current, not blank; init --wipe destroys its contents"
+            ;;
+        absent) die "no disk with serial $SERIAL" ;;
+        *) die "the disk is $current; lock it first" ;;
+    esac
+    read_key
+    cryptsetup luksFormat --batch-mode --type luks2 --cipher aes-xts-plain64 --key-size 512 \
+        --pbkdf argon2id --key-file "$key" "$DEVICE"
+    open_disk
+    mkfs.ext4 -q "$MAPPER"
+    mount_disk
+}
+
+unlock() {
+    local current
+    current=$(state)
+    case "$current" in
+        locked) ;;
+        unlocked) echo "user-data is already unlocked"; return ;;
+        uninitialised) die "the disk is blank; run init once" ;;
+        absent) die "no disk with serial $SERIAL" ;;
+        open) die "the disk is open but not mounted at $MOUNTPOINT; lock it first" ;;
+        *) die "the disk is $current: it has no LUKS2 header, and this image never mounts it unencrypted" ;;
+    esac
+    read_key
+    open_disk
+    mount_disk
+}
+
+lock() {
+    case "$(state)" in
+        unlocked | open) ;;
+        *) echo "user-data is not unlocked"; return ;;
+    esac
+    if [[ ! -e $OCI_WORKLOAD ]]; then
+        # Docker stops its containers through containerd, so containerd must
+        # outlive it, or the containers keep the disk busy. One systemctl call
+        # can run containerd's stop job first. Stopping the socket also stops
+        # docker.service and otelcol, and no connection can start Docker again.
+        systemctl stop docker.socket
+        systemctl stop containerd.service
+    fi
+    if mountpoint -q "$MOUNTPOINT"; then
+        umount "$MOUNTPOINT"
+    fi
+    cryptsetup close "$NAME"
+    echo "user-data locked"
+}
+
+command=${1-}
+shift || true
+case "$command" in
+    status)
+        ((EUID == 0)) || die "run as root"
+        find_disk
+        state
+        ;;
+    init | unlock | lock)
+        ((EUID == 0)) || die "run as root"
+        exec 9>/run/lock/confos-user-data
+        flock -n 9 || die "another confos-user-data is running"
+        find_disk
+        "$command" "$@"
+        ;;
+    -h | --help | help) usage ;;
+    *) usage >&2; exit 2 ;;
+esac

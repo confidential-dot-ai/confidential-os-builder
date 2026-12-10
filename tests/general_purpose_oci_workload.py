@@ -5,6 +5,7 @@ against a stand-in for docker."""
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import shutil
@@ -30,11 +31,24 @@ class RunnerTests(unittest.TestCase):
         self.daemon = self.dir / "etc/docker/daemon.json"
         self.daemon.parent.mkdir(parents=True)
         self.daemon.write_text('{"data-root": "/var/lib/user-data/docker", "mtu": 1420}\n')
+        self.containerd = self.dir / "etc/containerd/config.toml"
+        self.containerd.parent.mkdir(parents=True)
+        self.containerd.write_text((EXTRA / "etc/containerd/config.toml").read_text())
+        self.marker = self.dir / "run/general-purpose-oci-workload"
+        self.marker.parent.mkdir()
         self.calls = self.dir / "calls"
         self.docker = self.dir / "docker"
         self.docker.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {self.calls}\n[ "$1" != pull ] || [ ! -e {self.dir}/pull-fails ]\n')
         self.docker.chmod(0o755)
         self.gpu = self.dir / "nvidia.yaml"
+        self.mounts = self.dir / "mounts"
+        # umount uncovers the empty staging directory again.
+        for tool, effect in (("mount", ""), ("umount", 'rm -r "$1"/oci\n')):
+            stub = self.dir / tool
+            stub.write_text(f'#!/bin/sh\nprintf "{tool} %s\\n" "$*" >> {self.mounts}\n{effect}')
+            stub.chmod(0o755)
+        self.scratch = self.dir / "scratch"
+        self.run_dir = self.dir / "run"
 
     def bundle(self, *workloads, keys=(KEY,)):
         lines = list(keys) + ["# confos-oci-workload/v1 " + (w if isinstance(w, str) else json.dumps(w)) for w in workloads]
@@ -43,11 +57,28 @@ class RunnerTests(unittest.TestCase):
     def run_step(self, step):
         return subprocess.run(
             [sys.executable, "-I", str(RUNNER), step, "--pubkey", str(self.pubkey), "--daemon-json", str(self.daemon),
-             "--docker", str(self.docker), "--gpu-cdi-spec", str(self.gpu)],
+             "--containerd-toml", str(self.containerd), "--marker", str(self.marker),
+             "--docker", str(self.docker), "--gpu-cdi-spec", str(self.gpu),
+             "--mount", str(self.dir / "mount"), "--umount", str(self.dir / "umount"),
+             "--scratch-device", str(self.scratch), "--run-dir", str(self.run_dir)],
             capture_output=True, text=True)
 
     def docker_calls(self):
         return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def mount_calls(self):
+        """The mount and umount calls, with the random staging directory as STAGING."""
+        if not self.mounts.exists():
+            return []
+        self.assertEqual(list(self.run_dir.glob("oci-roots.*")), [], "the staging directory must be removed")
+        staging = re.escape(str(self.run_dir)) + r"/oci-roots\.\w+"
+        return [re.sub(staging, "STAGING", line) for line in self.mounts.read_text().splitlines()]
+
+    def roots_on(self, backing):
+        return [f"mount {backing} STAGING",
+                "mount --mkdir --bind STAGING/oci/docker-scratch /var/lib/docker-scratch",
+                "mount --mkdir --bind STAGING/oci/containerd-scratch /var/lib/containerd-scratch",
+                "umount STAGING"]
 
     def test_no_workload_changes_nothing(self):
         for keys in ((KEY,), ()):
@@ -58,12 +89,37 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.run_step("start").returncode, 0)
         self.assertEqual(self.docker_calls(), [])
         self.assertIn("/var/lib/user-data/docker", self.daemon.read_text())
+        self.assertIn("/var/lib/user-data/containerd", self.containerd.read_text())
+        self.assertFalse(self.marker.exists())
 
-    def test_prepare_moves_only_the_data_root(self):
+    def test_prepare_moves_only_the_runtime_roots_and_marks_them_moved(self):
         self.bundle({"image": IMAGE})
-        self.assertEqual(self.run_step("prepare").returncode, 0, self.run_step("prepare").stderr)
+        shipped = self.containerd.read_text()
+        for _ in range(2):
+            result = self.run_step("prepare")
+            self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(self.daemon.read_text()), {"data-root": "/var/lib/docker-scratch", "mtu": 1420})
+        self.assertEqual(self.containerd.read_text(), shipped.replace(
+            'root = "/var/lib/user-data/containerd"', 'root = "/var/lib/containerd-scratch"'))
+        self.assertTrue(self.marker.exists())
         self.assertEqual(self.docker_calls(), [])
+        # Without a scratch disk, a tmpfs sized like the initrd's state tmpfs.
+        self.assertEqual(self.mount_calls(), 2 * self.roots_on("-t tmpfs -o size=2G,nosuid,nodev tmpfs"))
+
+    def test_prepare_puts_the_roots_on_the_scratch_filesystem(self):
+        # Neither overlay /var nor anything the host supplies: the device the
+        # initrd opened with its own key.
+        self.bundle({"image": IMAGE})
+        self.scratch.touch()
+        result = self.run_step("prepare")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.mount_calls(), self.roots_on(f"-t ext4 {self.scratch}"))
+
+    def test_prepare_fails_without_a_single_containerd_root(self):
+        self.bundle({"image": IMAGE})
+        self.containerd.write_text('version = 2\nstate = "/run/containerd"\n')
+        self.assertNotEqual(self.run_step("prepare").returncode, 0)
+        self.assertFalse(self.marker.exists())
 
     def test_start_pulls_by_digest_and_runs_on_the_host_network(self):
         self.bundle({"image": IMAGE, "command": ["serve", "--port", "8080"], "env": {"B": "2", "A": "x y"}})
@@ -119,10 +175,12 @@ class UnitTests(unittest.TestCase):
     def test_units_are_ordered_around_docker_and_enabled(self):
         prepare = (UNITS / "general-purpose-oci-workload-prepare.service").read_text()
         start = (UNITS / "general-purpose-oci-workload.service").read_text()
-        self.assertIn("Before=docker.service", prepare)
+        # docker.socket, containerd and docker check the marker it writes.
+        self.assertIn("DefaultDependencies=no", prepare)
+        self.assertIn("Before=sockets.target docker.socket containerd.service docker.service", prepare)
         self.assertIn("After=general-purpose-oci-workload-prepare.service docker.service", start)
-        for unit in (prepare, start):
-            self.assertIn("ConditionPathExists=/run/confai/operator-pubkey", unit)
+        self.assertIn("ConditionPathExists=/run/confai/operator-pubkey", prepare)
+        self.assertIn("ConditionPathExists=/run/general-purpose-oci-workload", start)
         preset = PRESET.read_text().splitlines()
         self.assertIn("enable general-purpose-oci-workload-prepare.service", preset)
         self.assertIn("enable general-purpose-oci-workload.service", preset)

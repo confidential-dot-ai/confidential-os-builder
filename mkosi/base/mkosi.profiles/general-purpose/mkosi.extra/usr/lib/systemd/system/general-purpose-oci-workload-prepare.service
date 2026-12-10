@@ -1,13 +1,15 @@
 [Unit]
-Description=Keep Docker state on encrypted scratch for a launch-bound OCI workload
+Description=Keep container state on encrypted scratch for a launch-bound OCI workload
 Documentation=https://github.com/confidential-dot-ai/confidential-os-builder/blob/main/docs/GENERAL-PURPOSE.md#oci-workloads
 # Does nothing unless the launch-bound pubkey bundle names a workload.
 ConditionPathExists=/run/confai/operator-pubkey
-# Not Before=docker.socket: sockets start before basic.target, which this
-# service follows, so that ordering is a cycle systemd breaks by dropping a
-# job. docker.service is what reads daemon.json, and socket activation waits
-# for it.
-Before=docker.service
+# Early boot: docker.socket starts before basic.target and, like containerd and
+# docker.service, only once this has written its marker. The initrd has
+# already mounted /etc and /run.
+DefaultDependencies=no
+After=local-fs.target
+Before=sockets.target docker.socket containerd.service docker.service shutdown.target
+Conflicts=shutdown.target
 
 [Service]
 Type=oneshot
