@@ -1,0 +1,8 @@
+# The confidential-sglang engine image's Ubuntu pockets (confidential/engine/Dockerfile),
+# copied by bin/mirror-apt-snapshot so the engine build can read our mirror first.
+Types: deb
+URIs: mirror+file:/etc/apt/mirrors/ubuntu.list
+Suites: noble noble-updates noble-security
+Components: main universe
+Architectures: amd64
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg

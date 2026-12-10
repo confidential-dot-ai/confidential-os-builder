@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Copy the pinned snapshot.ubuntu.com pockets into our own apt mirror.
 
-Every pocket in mkosi/*/mkosi.sandbox sources reads from a mirror list
-(mirror+file:) whose first entry is our mirror and whose last entry is
-snapshot.ubuntu.com at the same timestamp. This script fills the first from
+Every pocket in mkosi/*/mkosi.sandbox sources, and in the sources under
+mirrors/<image>/<timestamp> for images built outside this repository, reads
+from a mirror list (mirror+file:) whose first entry is our mirror and whose
+last entry is snapshot.ubuntu.com at the same timestamp. This script fills the first from
 the last, path for path, so apt sees the same signed repository:
 
 - InRelease (checked with gpgv against the Ubuntu archive keyring), Release
@@ -16,7 +17,9 @@ the last, path for path, so apt sees the same signed repository:
   A cached package that no index vouches for at its cached version is
   refreshed: the newer candidate of each pinned pocket set is fetched from
   snapshot.ubuntu.com and hash-checked;
-- --package NAME: the candidate of NAME in every pinned set that has it.
+- --package NAME: the candidate of NAME in every pinned set that has it;
+- the .debs named in mirrors/<image>/<timestamp>/packages, one
+  NAME:ARCH=VERSION per line, from that directory's pinned set.
 
 Ubuntu's files are uploaded unchanged; nothing is re-signed. Uploads go to
 Azure Blob Storage by plain HTTPS PUT and are skipped when a blob with the
@@ -112,10 +115,13 @@ def mirror_pair(sandbox, uri):
 
 
 class Suite:
-    """One pinned suite: where it comes from, where it goes, what apt reads."""
+    """One pinned suite: where it comes from, where it goes, what apt reads.
 
-    def __init__(self, ours, upstream, suite):
-        self.ours, self.upstream, self.suite = ours, upstream, suite
+    group names the candidate set the suite belongs to: "mkosi" for this
+    repository's images, the mirrors/<image>/<timestamp> directory otherwise."""
+
+    def __init__(self, group, ours, upstream, suite):
+        self.group, self.ours, self.upstream, self.suite = group, ours, upstream, suite
         self.components, self.arches, self.source = set(), set(), False
 
     @property
@@ -125,13 +131,15 @@ class Suite:
 
 def pinned_suites(root, arch):
     suites = {}
-    for path in sorted(root.glob("mkosi/*/mkosi.sandbox/etc/apt/sources.list.d/*.sources")):
+    for path in (sorted(root.glob("mkosi/*/mkosi.sandbox/etc/apt/sources.list.d/*.sources"))
+                 + sorted(root.glob("mirrors/*/*/etc/apt/sources.list.d/*.sources"))):
         sandbox = path.parents[3]
+        group = "mkosi" if sandbox.name == "mkosi.sandbox" else sandbox.relative_to(root).as_posix()
         for fields in stanzas(path):
             for uri in fields.get("URIs", []):
                 ours, upstream = mirror_pair(sandbox, uri)
                 for name in fields["Suites"]:
-                    suite = suites.setdefault((ours, name), Suite(ours, upstream, name))
+                    suite = suites.setdefault((group, ours, name), Suite(group, ours, upstream, name))
                     suite.components.update(fields["Components"])
                     if "deb" in fields["Types"]:
                         suite.arches.update(fields.get("Architectures", [arch]))
@@ -225,6 +233,23 @@ def packages_in(index):
             key, _, value = line.decode(errors="replace").partition(":")
             if key in wanted:
                 fields[key] = value.strip()
+
+
+def package_list(path):
+    """NAME:ARCH=VERSION lines of a packages file (none when it is absent)."""
+    if not path.is_file():
+        return []
+    return [line.strip() for line in path.read_text().splitlines() if line.strip() and not line.startswith("#")]
+
+
+def exact(packages, line):
+    """The Packages entry of exactly NAME:ARCH=VERSION, or None."""
+    name, _, version = line.partition("=")
+    name, _, arch = name.partition(":")
+    for entry in packages.get(name, ()):
+        if entry["Version"] == version and entry["Architecture"] == arch:
+            return entry
+    return None
 
 
 def digests(path):
@@ -357,8 +382,8 @@ class Mirror:
     def run(self):
         suites = pinned_suites(self.args.root, self.args.arch)
         releases, uploads = {}, []
-        # Pinned sets: suites sharing our mirror URL (one timestamp) form the
-        # candidate set apt resolves against.
+        # Pinned sets: suites of one group sharing our mirror URL (one
+        # timestamp) form the candidate set apt resolves against.
         sets = {}
         for suite, (files, indices) in zip(suites, self.pool.map(self.suite_files, suites)):
             releases[suite] = files
@@ -368,13 +393,14 @@ class Mirror:
                 uploads.append((f"{suite.ours}/{suite.dists}/{directory}/by-hash/SHA256/{digest}", staged))
                 if "/binary-" in path:
                     for entry in packages_in(lzma.decompress(staged.read_bytes())):
-                        sets.setdefault(suite.ours, (suite.upstream, {}))[1].setdefault(entry["Package"], []).append(entry)
+                        sets.setdefault((suite.group, suite.ours), (suite.upstream, {}))[1].setdefault(
+                            entry["Package"], []).append(entry)
 
         by_deb = {}
-        for ours, (upstream, packages) in sets.items():
+        for pin, (upstream, packages) in sets.items():
             for entries in packages.values():
                 for entry in entries:
-                    by_deb.setdefault((entry["deb"], entry["SHA256"]), []).append((ours, upstream, entry))
+                    by_deb.setdefault((entry["deb"], entry["SHA256"]), []).append((pin, upstream, entry))
 
         cached = {}
         for directory in self.args.cache:
@@ -392,38 +418,47 @@ class Mirror:
         for path, sha in hashed:
             name, version = (urllib.parse.unquote(field) for field in path.name.split("_")[:2])
             homes = by_deb.get((path.name, sha), ())
-            for ours, _, entry in homes:
-                debs[f"{ours}/{entry['Filename']}"] = (path, entry)
-                matched.setdefault(name, set()).add(ours)
+            for pin, _, entry in homes:
+                debs[f"{pin[1]}/{entry['Filename']}"] = (path, entry)
+                matched.setdefault(name, set()).add(pin)
             if not homes:
                 stale.setdefault(name, []).append(version)
         unknown = []
         fetch_list = []
         for name in sorted(matched.keys() | stale.keys()):
             found = False
-            for ours, (upstream, packages) in sets.items():
+            for (group, ours), (upstream, packages) in sets.items():
                 if name not in packages:
                     continue
                 found = True
                 best = max(packages[name], key=candidate_key)
                 if f"{ours}/{best['Filename']}" in debs:
                     continue
-                if ours in matched.get(name, ()) or any(
+                if (group, ours) in matched.get(name, ()) or any(
                         compare_versions(best["Version"], v) > 0 for v in stale.get(name, ())):
                     fetch_list.append((ours, upstream, best))
             if not found:
                 unknown.append(name)
         for name in self.args.package:
             hits = [(ours, upstream, max(packages[name], key=candidate_key))
-                    for ours, (upstream, packages) in sets.items() if name in packages]
+                    for (_, ours), (upstream, packages) in sets.items() if name in packages]
             if not hits:
                 self.missing.append(name)
             fetch_list += hits
+        for (group, ours), (upstream, packages) in sets.items():
+            if group != "mkosi":
+                for line in package_list(self.args.root / group / "packages"):
+                    entry = exact(packages, line)
+                    if entry is None:
+                        self.missing.append(f"{line} ({group})")
+                    else:
+                        fetch_list.append((ours, upstream, entry))
         for name in unknown:
             log(f"no pinned index lists {name}; not mirrored")
         log(f"{len(debs)} verified cached .debs, fetching {len(fetch_list)} from upstream")
 
-        list(self.pool.map(lambda item: self.fetch_deb(*item, debs), fetch_list))
+        fetch_list = {(ours, entry["Filename"]): (ours, upstream, entry) for ours, upstream, entry in fetch_list}
+        list(self.pool.map(lambda item: self.fetch_deb(*item, debs), fetch_list.values()))
         list(self.pool.map(lambda kv: self.uploader.put(kv[0], kv[1][0]), sorted(debs.items())))
         list(self.pool.map(lambda kv: self.uploader.put(*kv), uploads))
         # Release files last: a suite becomes visible once its indices and

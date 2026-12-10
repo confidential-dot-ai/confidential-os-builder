@@ -11,6 +11,14 @@ a warning.
 
 ## [Unreleased]
 
+### Added
+- The `apt-mirror` workflow also copies the confidential-sglang engine's
+  Ubuntu pockets (`noble`, `noble-updates`, `noble-security`; main and
+  universe, amd64) at `20261104T000000Z` and `20261206T000000Z`, with the
+  exact `.deb`s of the engine's apt closure listed under
+  `mirrors/confidential-sglang-engine/<timestamp>/packages`. Every file is
+  still checked against Ubuntu's signed indices; nothing is re-signed.
+
 ### Fixed
 - `tdx-measure extract-platform` fails on a CCEL boot variable whose name
   is not `BootOrder` or `Boot####` (upper-case hex), instead of using that
