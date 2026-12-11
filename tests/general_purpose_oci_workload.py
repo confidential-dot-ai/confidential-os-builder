@@ -35,6 +35,8 @@ class RunnerTests(unittest.TestCase):
         self.docker.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {self.calls}\n[ "$1" != pull ] || [ ! -e {self.dir}/pull-fails ]\n')
         self.docker.chmod(0o755)
         self.gpu = self.dir / "nvidia.yaml"
+        self.socket = self.dir / "docker.sock"
+        self.socket.touch()
 
     def bundle(self, *workloads, keys=(KEY,)):
         lines = list(keys) + ["# confos-oci-workload/v1 " + (w if isinstance(w, str) else json.dumps(w)) for w in workloads]
@@ -43,7 +45,7 @@ class RunnerTests(unittest.TestCase):
     def run_step(self, step):
         return subprocess.run(
             [sys.executable, "-I", str(RUNNER), step, "--pubkey", str(self.pubkey), "--daemon-json", str(self.daemon),
-             "--docker", str(self.docker), "--gpu-cdi-spec", str(self.gpu)],
+             "--docker", str(self.docker), "--gpu-cdi-spec", str(self.gpu), "--docker-socket", str(self.socket)],
             capture_output=True, text=True)
 
     def docker_calls(self):
@@ -81,6 +83,28 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.run_step("start").returncode, 0)
         self.assertIn("--device nvidia.com/gpu=all", self.docker_calls()[-1])
 
+    def test_start_gives_the_docker_socket_only_when_the_line_asks(self):
+        for workload in ({"image": IMAGE}, {"image": IMAGE, "docker": False}):
+            self.bundle(workload)
+            self.assertEqual(self.run_step("start").returncode, 0)
+            self.assertNotIn("docker.sock", self.docker_calls()[-1])
+            self.assertNotIn("--group-add", self.docker_calls()[-1])
+        self.bundle({"image": IMAGE, "docker": True, "env": {"A": "1"}})
+        self.assertEqual(self.run_step("start").returncode, 0)
+        self.assertEqual(
+            self.docker_calls()[-1],
+            "run --detach --name confos-workload --network host --restart unless-stopped"
+            f" --volume {self.socket}:{self.socket} --group-add {self.socket.stat().st_gid} --env A=1 -- " + IMAGE)
+
+    def test_a_missing_docker_socket_fails_the_unit_and_says_so(self):
+        self.socket.unlink()
+        self.bundle({"image": IMAGE, "docker": True})
+        result = self.run_step("start")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(str(self.socket), result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(any(call.startswith("run ") for call in self.docker_calls()))
+
     def test_a_failed_pull_fails_the_unit(self):
         (self.dir / "pull-fails").touch()
         self.bundle({"image": IMAGE})
@@ -96,6 +120,8 @@ class RunnerTests(unittest.TestCase):
             {"image": IMAGE, "command": "serve"},
             {"image": IMAGE, "env": {"1A": "x"}},
             {"image": IMAGE, "privileged": True},
+            {"image": IMAGE, "docker": "true"},
+            {"image": IMAGE, "docker": 1},
             "not json",
         ]
         for workload in bad:

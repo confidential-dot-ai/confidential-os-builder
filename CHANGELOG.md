@@ -11,6 +11,17 @@ a warning.
 
 ## [Unreleased]
 
+### Added
+- A launch-bound OCI workload may ask for the guest's Docker socket:
+  `"docker": true` in the `# confos-oci-workload/v1` line mounts
+  `/var/run/docker.sock` into `confos-workload` and adds the socket's group
+  to it, for a workload that builds images or starts other containers.
+  Access to the socket is guest-root-equivalent. The field is inside the
+  bytes bound into RTMR[3]/HOSTDATA, so a verifier that checks the exact
+  line it expects accepts or refuses a launch by it. Lines without the
+  field run as before. **Alters measurements** of the `general-purpose` and
+  `general-purpose-gpu` images.
+
 ### Fixed
 - `tdx-measure extract-platform` fails on a CCEL boot variable whose name
   is not `BootOrder` or `Boot####` (upper-case hex), instead of using that
