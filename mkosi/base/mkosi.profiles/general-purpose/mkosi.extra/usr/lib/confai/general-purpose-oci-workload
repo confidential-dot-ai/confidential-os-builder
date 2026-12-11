@@ -48,8 +48,9 @@ MARKER = "# confos-oci-workload/v1 "
 CONTAINER = "confos-workload"
 DATA_ROOT = "/var/lib/docker-scratch"
 # The initrd opens the scratch disk here and keeps the state overlays on it.
+# The mount is not under /run/confai, which is bound read-only.
 SCRATCH_DEVICE = "/dev/mapper/scratch"
-SCRATCH_MOUNT = "/run/confai/oci-workload-scratch"
+SCRATCH_MOUNT = "/run/general-purpose-oci-workload/scratch"
 # containerd's own root, a top-level key: before the first table.
 CONTAINERD_ROOT_LINE = re.compile(r'^root[ \t]*=[ \t]*(?:"[^"\n]*"|\'[^\'\n]*\')[ \t]*$', re.MULTILINE)
 GPU_CDI_SPEC = "/var/run/cdi/nvidia.yaml"

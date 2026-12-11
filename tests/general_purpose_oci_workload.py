@@ -37,7 +37,7 @@ class RunnerTests(unittest.TestCase):
         self.containerd.parent.mkdir(parents=True)
         self.containerd.write_text(CONTAINERD_CONFIG)
         self.device = self.dir / "scratch-device"  # absent: a guest without a scratch disk
-        self.scratch = self.dir / "run/confai/oci-workload-scratch"
+        self.scratch = self.dir / "run/general-purpose-oci-workload/scratch"
         self.mount = self.dir / "mount"
         self.mount.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {self.dir}/mounts\n[ ! -e {self.dir}/mount-fails ]\n')
         self.mount.chmod(0o755)

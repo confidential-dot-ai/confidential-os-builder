@@ -163,7 +163,7 @@ the line knows whether the workload was given it.
 At boot, `general-purpose-oci-workload-prepare` moves Docker's data root to
 `/var/lib/docker-scratch` (encrypted scratch, or the RAM tmpfs without a
 scratch disk) and containerd's root, where Docker keeps images and
-containers' filesystems, to `/run/confai/oci-workload-scratch/containerd`
+containers' filesystems, to `/run/general-purpose-oci-workload/scratch/containerd`
 before either starts. With a scratch disk that path is the encrypted scratch
 filesystem itself, mounted there, because `/var` is an overlay and cannot
 hold containers' own overlays; without one it is the RAM tmpfs `/run`, so
