@@ -166,10 +166,18 @@ scratch disk) and containerd's root, where Docker keeps images and
 containers' filesystems, to `/run/general-purpose-oci-workload/scratch/containerd`
 before either starts. With a scratch disk that path is the encrypted scratch
 filesystem itself, mounted there, because `/var` is an overlay and cannot
-hold containers' own overlays; without one it is the RAM tmpfs `/run`, so
-images then count against the guest's memory. Both daemons require that
-step, so neither runs when it fails.
-`general-purpose-oci-workload` refuses to start unless both are set so, then
+hold containers' own overlays; without one it is the RAM tmpfs `/run`: images
+and containers' filesystems then share its 20% of the guest's memory, and
+because `/run` is mounted `nosuid,nodev`, setuid programs in a container gain
+nothing. A guest that runs large images, or ones that rely on setuid
+programs, needs the scratch disk.
+
+Both daemons require that step. When it fails (the mount, or a containerd
+configuration without exactly one top-level `root`), neither starts for that
+boot, the workload does not run, and the failure to read is
+`general-purpose-oci-workload-prepare.service`'s; the same holds for a
+workload line the guest refuses. `general-purpose-oci-workload` checks again
+that both stores are so, in case either changed after that step, then
 pulls the image by digest and runs it as the container `confos-workload`
 with `--network host --restart unless-stopped`, adding
 `--device nvidia.com/gpu=all` on a GPU guest and the Docker socket with its

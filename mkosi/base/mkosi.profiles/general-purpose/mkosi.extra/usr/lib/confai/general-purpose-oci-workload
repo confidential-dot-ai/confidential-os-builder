@@ -27,8 +27,11 @@ general-purpose environment. With it:
            is an overlay, which cannot hold containers' own overlays), or
            to the RAM tmpfs /run without a scratch disk. So every boot
            pulls the image again and Docker checks its digest.
-  start    (after docker.service) refuses unless both are configured so,
-           then pulls the image by digest and runs it as
+           Both daemons require this step: when it fails, neither
+           starts, and the failure is this unit's.
+  start    (after docker.service) checks again that both are so, in
+           case either changed since, then pulls the image by digest and
+           runs it as
            the container `confos-workload` on the host network, with the
            guest's GPUs when the guest has NVIDIA CDI devices.
 
@@ -47,7 +50,9 @@ import tempfile
 MARKER = "# confos-oci-workload/v1 "
 CONTAINER = "confos-workload"
 DATA_ROOT = "/var/lib/docker-scratch"
-# The initrd opens the scratch disk here and keeps the state overlays on it.
+# The initrd opens the scratch disk here. prepare mounts it so containerd's
+# root is on the scratch filesystem itself; Docker's data root stays under
+# the /var overlay, whose upper layer is on the same filesystem.
 # The mount is not under /run/confai, which is bound read-only.
 SCRATCH_DEVICE = "/dev/mapper/scratch"
 SCRATCH_MOUNT = "/run/general-purpose-oci-workload/scratch"

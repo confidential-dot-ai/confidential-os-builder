@@ -241,13 +241,15 @@ class UnitTests(unittest.TestCase):
                     "ExecStart=/bin/true" if line.startswith("ExecStart=") else line for line in text.splitlines()) + "\n")
             (units / "docker.socket").write_text(
                 "[Socket]\nListenStream=/run/docker.sock\n[Install]\nWantedBy=sockets.target\n")
-            (units / "containerd.service").write_text(
-                "[Unit]\nAfter=network.target local-fs.target general-purpose-oci-workload-prepare.service\n"
-                "Requires=general-purpose-oci-workload-prepare.service\n[Service]\nExecStart=/bin/true\n")
-            (units / "docker.service").write_text(
-                "[Unit]\nAfter=network-online.target docker.socket containerd.service general-purpose-oci-workload-prepare.service\n"
-                "Wants=network-online.target containerd.service\n"
-                "Requires=docker.socket general-purpose-oci-workload-prepare.service\n[Service]\nExecStart=/bin/true\n")
+            # The daemons as packaged, with the [Unit] lines of the drop-ins that ship.
+            for daemon, packaged in (("containerd", "After=network.target local-fs.target\n"),
+                                     ("docker", "After=network-online.target docker.socket containerd.service\n"
+                                                "Wants=network-online.target containerd.service\nRequires=docker.socket\n")):
+                drop_in = (EXTRA / f"etc/systemd/system/{daemon}.service.d/10-general-purpose-persistent-state.conf").read_text()
+                shipped = drop_in.split("[Unit]\n", 1)[1].split("\n[", 1)[0]
+                self.assertIn("general-purpose-oci-workload-prepare.service", shipped)
+                (units / f"{daemon}.service").write_text(
+                    f"[Unit]\n{packaged}{shipped}\n[Service]\nExecStart=/bin/true\n")
             for target, unit in (("multi-user.target", "docker.service"), ("multi-user.target", "containerd.service"),
                                  ("sockets.target", "docker.socket"),
                                  ("multi-user.target", "general-purpose-oci-workload-prepare.service"),
