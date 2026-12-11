@@ -161,10 +161,14 @@ only serves. The field is part of the bound line, so a verifier that checks
 the line knows whether the workload was given it.
 
 At boot, `general-purpose-oci-workload-prepare` moves Docker's data root to
-`/var/lib/docker-scratch` and containerd's root, where Docker keeps images
-and containers' filesystems, to `/var/lib/containerd-scratch` (encrypted
-scratch, or the RAM tmpfs without a scratch disk) before either starts; both daemons require that step, so neither runs when
-it fails.
+`/var/lib/docker-scratch` (encrypted scratch, or the RAM tmpfs without a
+scratch disk) and containerd's root, where Docker keeps images and
+containers' filesystems, to `/run/confai/oci-workload-scratch/containerd`
+before either starts. With a scratch disk that path is the encrypted scratch
+filesystem itself, mounted there, because `/var` is an overlay and cannot
+hold containers' own overlays; without one it is the RAM tmpfs `/run`, so
+images then count against the guest's memory. Both daemons require that
+step, so neither runs when it fails.
 `general-purpose-oci-workload` refuses to start unless both are set so, then
 pulls the image by digest and runs it as the container `confos-workload`
 with `--network host --restart unless-stopped`, adding

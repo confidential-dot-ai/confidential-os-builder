@@ -36,6 +36,11 @@ class RunnerTests(unittest.TestCase):
         self.containerd = self.dir / "etc/containerd/config.toml"
         self.containerd.parent.mkdir(parents=True)
         self.containerd.write_text(CONTAINERD_CONFIG)
+        self.device = self.dir / "scratch-device"  # absent: a guest without a scratch disk
+        self.scratch = self.dir / "run/confai/oci-workload-scratch"
+        self.mount = self.dir / "mount"
+        self.mount.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {self.dir}/mounts\n[ ! -e {self.dir}/mount-fails ]\n')
+        self.mount.chmod(0o755)
         self.calls = self.dir / "calls"
         self.docker = self.dir / "docker"
         self.docker.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {self.calls}\n[ "$1" != pull ] || [ ! -e {self.dir}/pull-fails ]\n')
@@ -53,7 +58,8 @@ class RunnerTests(unittest.TestCase):
             self.run_step("prepare")
         return subprocess.run(
             [sys.executable, "-I", str(RUNNER), step, "--pubkey", str(self.pubkey), "--daemon-json", str(self.daemon),
-             "--containerd-config", str(self.containerd),
+             "--containerd-config", str(self.containerd), "--scratch-device", str(self.device),
+             "--scratch-mount", str(self.scratch), "--mount", str(self.mount),
              "--docker", str(self.docker), "--gpu-cdi-spec", str(self.gpu), "--docker-socket", str(self.socket)],
             capture_output=True, text=True)
 
@@ -78,8 +84,31 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(self.daemon.read_text()), {"data-root": "/var/lib/docker-scratch", "mtu": 1420})
             self.assertEqual(self.containerd.read_text(),
-                             CONTAINERD_CONFIG.replace("/var/lib/user-data/containerd", "/var/lib/containerd-scratch"))
+                             CONTAINERD_CONFIG.replace("/var/lib/user-data/containerd", f"{self.scratch}/containerd"))
         self.assertEqual(self.docker_calls(), [])
+        self.assertFalse((self.dir / "mounts").exists())  # no scratch disk: /run itself
+        self.assertEqual(self.scratch.stat().st_mode & 0o777, 0o700)
+
+    def test_prepare_mounts_the_scratch_disk_and_start_needs_it_mounted(self):
+        self.bundle({"image": IMAGE})
+        self.device.touch()
+        self.assertEqual(self.run_step("prepare").returncode, 0)
+        self.assertEqual((self.dir / "mounts").read_text(), f"{self.device} {self.scratch}\n")
+        # The stand-in mounted nothing, as when the mount is gone at start.
+        result = self.run_step("start", prepared=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("is not mounted", result.stderr)
+        self.assertEqual(self.docker_calls(), [])
+
+    def test_a_failed_mount_leaves_both_stores(self):
+        self.bundle({"image": IMAGE})
+        self.device.touch()
+        (self.dir / "mount-fails").touch()
+        result = self.run_step("prepare")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot mount", result.stderr)
+        self.assertEqual(self.containerd.read_text(), CONTAINERD_CONFIG)
+        self.assertIn("/var/lib/user-data/docker", self.daemon.read_text())
 
     def test_prepare_leaves_both_stores_when_containerd_has_no_single_root(self):
         self.bundle({"image": IMAGE})
