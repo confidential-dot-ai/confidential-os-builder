@@ -163,7 +163,8 @@ the line knows whether the workload was given it.
 At boot, `general-purpose-oci-workload-prepare` moves Docker's data root to
 `/var/lib/docker-scratch` and containerd's root, where Docker keeps images
 and containers' filesystems, to `/var/lib/containerd-scratch` (encrypted
-scratch, or the RAM tmpfs without a scratch disk) before either starts.
+scratch, or the RAM tmpfs without a scratch disk) before either starts; both daemons require that step, so neither runs when
+it fails.
 `general-purpose-oci-workload` refuses to start unless both are set so, then
 pulls the image by digest and runs it as the container `confos-workload`
 with `--network host --restart unless-stopped`, adding

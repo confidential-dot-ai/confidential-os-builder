@@ -95,11 +95,18 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn("containerd", result.stderr)
                 self.assertIn("/var/lib/user-data/docker", self.daemon.read_text())
 
-    def test_start_refuses_stores_that_were_not_moved(self):
+    def test_start_refuses_unless_both_stores_were_moved(self):
         self.bundle({"image": IMAGE})
-        result = self.run_step("start", prepared=False)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("not on encrypted scratch", result.stderr)
+        self.assertEqual(self.run_step("prepare").returncode, 0)
+        moved = {self.daemon: self.daemon.read_text(), self.containerd: self.containerd.read_text()}
+        before = {self.daemon: '{"data-root": "/var/lib/user-data/docker"}\n', self.containerd: CONTAINERD_CONFIG}
+        for unmoved in ([self.daemon], [self.containerd], [self.daemon, self.containerd]):
+            with self.subTest(unmoved=[path.name for path in unmoved]):
+                for path in moved:
+                    path.write_text(before[path] if path in unmoved else moved[path])
+                result = self.run_step("start", prepared=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("not on encrypted scratch", result.stderr)
         self.assertEqual(self.docker_calls(), [])
 
     def test_start_pulls_by_digest_and_runs_on_the_host_network(self):
@@ -181,7 +188,10 @@ class UnitTests(unittest.TestCase):
         prepare = (UNITS / "general-purpose-oci-workload-prepare.service").read_text()
         start = (UNITS / "general-purpose-oci-workload.service").read_text()
         self.assertIn("Before=containerd.service docker.service", prepare)
-        self.assertIn("WantedBy=multi-user.target containerd.service docker.service", prepare)
+        for daemon in ("containerd", "docker"):  # neither starts when prepare fails
+            drop_in = (EXTRA / f"etc/systemd/system/{daemon}.service.d/10-general-purpose-persistent-state.conf").read_text()
+            self.assertIn("Requires=general-purpose-oci-workload-prepare.service", drop_in)
+            self.assertIn("After=general-purpose-oci-workload-prepare.service", drop_in)
         self.assertIn("After=general-purpose-oci-workload-prepare.service docker.service", start)
         for unit in (prepare, start):
             self.assertIn("ConditionPathExists=/run/confai/operator-pubkey", unit)
@@ -203,15 +213,15 @@ class UnitTests(unittest.TestCase):
             (units / "docker.socket").write_text(
                 "[Socket]\nListenStream=/run/docker.sock\n[Install]\nWantedBy=sockets.target\n")
             (units / "containerd.service").write_text(
-                "[Unit]\nAfter=network.target local-fs.target\n[Service]\nExecStart=/bin/true\n")
+                "[Unit]\nAfter=network.target local-fs.target general-purpose-oci-workload-prepare.service\n"
+                "Requires=general-purpose-oci-workload-prepare.service\n[Service]\nExecStart=/bin/true\n")
             (units / "docker.service").write_text(
-                "[Unit]\nAfter=network-online.target docker.socket containerd.service\nWants=network-online.target\n"
-                "Requires=docker.socket\n[Service]\nExecStart=/bin/true\n")
+                "[Unit]\nAfter=network-online.target docker.socket containerd.service general-purpose-oci-workload-prepare.service\n"
+                "Wants=network-online.target containerd.service\n"
+                "Requires=docker.socket general-purpose-oci-workload-prepare.service\n[Service]\nExecStart=/bin/true\n")
             for target, unit in (("multi-user.target", "docker.service"), ("multi-user.target", "containerd.service"),
-                                 ("containerd.service", "general-purpose-oci-workload-prepare.service"),
                                  ("sockets.target", "docker.socket"),
                                  ("multi-user.target", "general-purpose-oci-workload-prepare.service"),
-                                 ("docker.service", "general-purpose-oci-workload-prepare.service"),
                                  ("multi-user.target", "general-purpose-oci-workload.service")):
                 wants = units / f"{target}.wants"
                 wants.mkdir(exist_ok=True)

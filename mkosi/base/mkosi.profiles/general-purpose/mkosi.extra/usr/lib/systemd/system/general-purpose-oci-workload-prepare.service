@@ -7,7 +7,8 @@ ConditionPathExists=/run/confai/operator-pubkey
 # service follows, so that ordering is a cycle systemd breaks by dropping a
 # job. docker.service is what reads daemon.json, and socket activation waits
 # for it. containerd.service reads its config when it starts, and holds the
-# images and the containers' filesystems.
+# images and the containers' filesystems. Both require this unit (their
+# drop-ins), so neither runs on stores this failed to move.
 Before=containerd.service docker.service
 
 [Service]
@@ -16,4 +17,4 @@ ExecStart=/usr/lib/confai/general-purpose-oci-workload prepare
 RemainAfterExit=yes
 
 [Install]
-WantedBy=multi-user.target containerd.service docker.service
+WantedBy=multi-user.target
