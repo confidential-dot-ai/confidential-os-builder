@@ -17,6 +17,10 @@ a warning.
   name as a file name under `boot-vars/`.
 
 ### Changed
+- The initrd computes the binding of the `pubkey` bundle from the copy it
+  stages for the guest (`/run/confai/operator-pubkey`). The digest is over
+  the same bytes, so reference values for the binding do not change.
+  **Alters measurements** of every image, as the initrd changes.
 - Bump the shared guest kernel from Linux 6.18.65 to 6.18.67 for the base,
   general-purpose CPU and general-purpose GPU images. The trusted-AML and
   SEV-SNP measurement-register patches apply unchanged; 6.18.66 and 6.18.67
