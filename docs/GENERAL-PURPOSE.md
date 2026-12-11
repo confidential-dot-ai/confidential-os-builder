@@ -162,14 +162,29 @@ the line knows whether the workload was given it.
 
 At boot, `general-purpose-oci-workload-prepare` moves Docker's data root to
 `/var/lib/docker-scratch` (encrypted scratch, or the RAM tmpfs without a
-scratch disk) before Docker starts, and `general-purpose-oci-workload` then
+scratch disk) and containerd's root, where Docker keeps images and
+containers' filesystems, to `/run/general-purpose-oci-workload/scratch/containerd`
+before either starts. With a scratch disk that path is the encrypted scratch
+filesystem itself, mounted there, because `/var` is an overlay and cannot
+hold containers' own overlays; without one it is the RAM tmpfs `/run`: images
+and containers' filesystems then share its 20% of the guest's memory, and
+because `/run` is mounted `nosuid,nodev`, setuid programs in a container gain
+nothing. A guest that runs large images, or ones that rely on setuid
+programs, needs the scratch disk.
+
+Both daemons require that step. When it fails (the mount, or a containerd
+configuration without exactly one top-level `root`), neither starts for that
+boot, the workload does not run, and the failure to read is
+`general-purpose-oci-workload-prepare.service`'s; the same holds for a
+workload line the guest refuses. `general-purpose-oci-workload` checks again
+that both stores are so, in case either changed after that step, then
 pulls the image by digest and runs it as the container `confos-workload`
 with `--network host --restart unless-stopped`, adding
 `--device nvidia.com/gpu=all` on a GPU guest and the Docker socket with its
 group when the line asks for it. A failed pull is retried every
-10 s. Each boot starts from empty Docker state and pulls again, so Docker
-checks the digest on every boot and no image layer lives on the
-host-readable user-data disk.
+10 s. Each boot starts from empty Docker and containerd state and pulls again, so
+Docker checks the digest on every boot and no image layer or container
+filesystem lives on the host-readable user-data disk.
 
 **What the quote proves.** The initrd binds the exact bytes of `pubkey`, the
 workload line included, into RTMR[3] on TDX and checks them against HOSTDATA
