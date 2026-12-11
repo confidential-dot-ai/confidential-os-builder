@@ -21,6 +21,9 @@ KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIN3rqB042NenyM+fGqjpQ19oA+lo1FMJ+R4K9
 IMAGE = "ghcr.io/stefanprodan/podinfo@sha256:" + "a" * 64
 
 
+CONTAINERD_CONFIG = 'version = 2\nroot = "/var/lib/user-data/containerd"\nstate = "/run/containerd"\n\n[plugins."io.containerd.grpc.v1.cri"]\n  root = "untouched"\n'
+
+
 class RunnerTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -30,6 +33,9 @@ class RunnerTests(unittest.TestCase):
         self.daemon = self.dir / "etc/docker/daemon.json"
         self.daemon.parent.mkdir(parents=True)
         self.daemon.write_text('{"data-root": "/var/lib/user-data/docker", "mtu": 1420}\n')
+        self.containerd = self.dir / "etc/containerd/config.toml"
+        self.containerd.parent.mkdir(parents=True)
+        self.containerd.write_text(CONTAINERD_CONFIG)
         self.calls = self.dir / "calls"
         self.docker = self.dir / "docker"
         self.docker.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {self.calls}\n[ "$1" != pull ] || [ ! -e {self.dir}/pull-fails ]\n')
@@ -42,9 +48,12 @@ class RunnerTests(unittest.TestCase):
         lines = list(keys) + ["# confos-oci-workload/v1 " + (w if isinstance(w, str) else json.dumps(w)) for w in workloads]
         self.pubkey.write_text("".join(line + "\n" for line in lines))
 
-    def run_step(self, step):
+    def run_step(self, step, prepared=True):
+        if step == "start" and prepared:  # as at boot: prepare runs first
+            self.run_step("prepare")
         return subprocess.run(
             [sys.executable, "-I", str(RUNNER), step, "--pubkey", str(self.pubkey), "--daemon-json", str(self.daemon),
+             "--containerd-config", str(self.containerd),
              "--docker", str(self.docker), "--gpu-cdi-spec", str(self.gpu), "--docker-socket", str(self.socket)],
             capture_output=True, text=True)
 
@@ -60,11 +69,37 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.run_step("start").returncode, 0)
         self.assertEqual(self.docker_calls(), [])
         self.assertIn("/var/lib/user-data/docker", self.daemon.read_text())
+        self.assertEqual(self.containerd.read_text(), CONTAINERD_CONFIG)
 
-    def test_prepare_moves_only_the_data_root(self):
+    def test_prepare_moves_only_the_two_stores(self):
         self.bundle({"image": IMAGE})
-        self.assertEqual(self.run_step("prepare").returncode, 0, self.run_step("prepare").stderr)
-        self.assertEqual(json.loads(self.daemon.read_text()), {"data-root": "/var/lib/docker-scratch", "mtu": 1420})
+        for _ in range(2):  # a second run changes nothing more
+            result = self.run_step("prepare")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(self.daemon.read_text()), {"data-root": "/var/lib/docker-scratch", "mtu": 1420})
+            self.assertEqual(self.containerd.read_text(),
+                             CONTAINERD_CONFIG.replace("/var/lib/user-data/containerd", "/var/lib/containerd-scratch"))
+        self.assertEqual(self.docker_calls(), [])
+
+    def test_prepare_leaves_both_stores_when_containerd_has_no_single_root(self):
+        self.bundle({"image": IMAGE})
+        for config in ("version = 2\n", CONTAINERD_CONFIG.replace("state =", 'root = "/elsewhere"\nstate ='),
+                       'version = 2\n[plugins]\nroot = "/var/lib/user-data/containerd"\n', None):
+            with self.subTest(config=config):
+                if config is None:
+                    self.containerd.unlink()
+                else:
+                    self.containerd.write_text(config)
+                result = self.run_step("prepare")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("containerd", result.stderr)
+                self.assertIn("/var/lib/user-data/docker", self.daemon.read_text())
+
+    def test_start_refuses_stores_that_were_not_moved(self):
+        self.bundle({"image": IMAGE})
+        result = self.run_step("start", prepared=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("not on encrypted scratch", result.stderr)
         self.assertEqual(self.docker_calls(), [])
 
     def test_start_pulls_by_digest_and_runs_on_the_host_network(self):
@@ -145,7 +180,8 @@ class UnitTests(unittest.TestCase):
     def test_units_are_ordered_around_docker_and_enabled(self):
         prepare = (UNITS / "general-purpose-oci-workload-prepare.service").read_text()
         start = (UNITS / "general-purpose-oci-workload.service").read_text()
-        self.assertIn("Before=docker.service", prepare)
+        self.assertIn("Before=containerd.service docker.service", prepare)
+        self.assertIn("WantedBy=multi-user.target containerd.service docker.service", prepare)
         self.assertIn("After=general-purpose-oci-workload-prepare.service docker.service", start)
         for unit in (prepare, start):
             self.assertIn("ConditionPathExists=/run/confai/operator-pubkey", unit)
@@ -166,10 +202,14 @@ class UnitTests(unittest.TestCase):
                     "ExecStart=/bin/true" if line.startswith("ExecStart=") else line for line in text.splitlines()) + "\n")
             (units / "docker.socket").write_text(
                 "[Socket]\nListenStream=/run/docker.sock\n[Install]\nWantedBy=sockets.target\n")
+            (units / "containerd.service").write_text(
+                "[Unit]\nAfter=network.target local-fs.target\n[Service]\nExecStart=/bin/true\n")
             (units / "docker.service").write_text(
-                "[Unit]\nAfter=network-online.target docker.socket\nWants=network-online.target\n"
+                "[Unit]\nAfter=network-online.target docker.socket containerd.service\nWants=network-online.target\n"
                 "Requires=docker.socket\n[Service]\nExecStart=/bin/true\n")
-            for target, unit in (("multi-user.target", "docker.service"), ("sockets.target", "docker.socket"),
+            for target, unit in (("multi-user.target", "docker.service"), ("multi-user.target", "containerd.service"),
+                                 ("containerd.service", "general-purpose-oci-workload-prepare.service"),
+                                 ("sockets.target", "docker.socket"),
                                  ("multi-user.target", "general-purpose-oci-workload-prepare.service"),
                                  ("docker.service", "general-purpose-oci-workload-prepare.service"),
                                  ("multi-user.target", "general-purpose-oci-workload.service")):

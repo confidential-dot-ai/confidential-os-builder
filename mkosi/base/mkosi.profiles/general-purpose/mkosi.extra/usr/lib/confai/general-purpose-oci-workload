@@ -19,11 +19,14 @@ the workload, and that grant, too.
 Without the line this does nothing, and the guest is the usual
 general-purpose environment. With it:
 
-  prepare  (before docker.service) moves Docker's data root from the
-           host-readable user-data disk to /var/lib/docker-scratch, on the
-           encrypted scratch disk (or the RAM tmpfs without one), so every
-           boot pulls the image again and Docker checks its digest.
-  start    (after docker.service) pulls the image by digest and runs it as
+  prepare  (before containerd.service and docker.service) moves Docker's
+           data root and containerd's root, which holds the images and
+           the containers' filesystems, from the host-readable user-data
+           disk to /var/lib/docker-scratch and /var/lib/containerd-scratch,
+           on the encrypted scratch disk (or the RAM tmpfs without one), so
+           every boot pulls the image again and Docker checks its digest.
+  start    (after docker.service) refuses unless both are configured so,
+           then pulls the image by digest and runs it as
            the container `confos-workload` on the host network, with the
            guest's GPUs when the guest has NVIDIA CDI devices.
 
@@ -42,6 +45,9 @@ import tempfile
 MARKER = "# confos-oci-workload/v1 "
 CONTAINER = "confos-workload"
 DATA_ROOT = "/var/lib/docker-scratch"
+CONTAINERD_ROOT = "/var/lib/containerd-scratch"
+# containerd's own root, a top-level key: before the first table.
+CONTAINERD_ROOT_LINE = re.compile(r'^root[ \t]*=[ \t]*(?:"[^"\n]*"|\'[^\'\n]*\')[ \t]*$', re.MULTILINE)
 GPU_CDI_SPEC = "/var/run/cdi/nvidia.yaml"
 DOCKER_SOCKET = "/var/run/docker.sock"
 # A registry host (with a dot, a port or localhost), a lowercase repository
@@ -95,8 +101,36 @@ def workload(pubkey_path):
     return {"image": image, "command": command, "env": env, "docker": use_docker}
 
 
-def prepare(daemon_json):
-    """Point Docker's data root at encrypted scratch, keeping every other setting."""
+def containerd_root(text):
+    """The match of containerd's one top-level root line in its config."""
+    top = text.split("\n[", 1)[0]
+    found = CONTAINERD_ROOT_LINE.findall(top)
+    if len(found) != 1:
+        raise Invalid(f"containerd's config sets its root {len(found)} times before its first table, not once")
+    return CONTAINERD_ROOT_LINE.search(top)
+
+
+def replace_file(path, text):
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix="." + os.path.basename(path) + ".")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def prepare(daemon_json, containerd_config):
+    """Point Docker's data root and containerd's root at encrypted scratch, keeping every other setting."""
+    # containerd first: a config it cannot move must leave Docker's as it was,
+    # so that the two stores never part.
+    with open(containerd_config, encoding="utf-8") as f:
+        text = f.read()
+    line = containerd_root(text)
+    wanted = f'root = "{CONTAINERD_ROOT}"'
+    if line.group(0) != wanted:
+        # containerd creates its root itself.
+        replace_file(containerd_config, text[:line.start()] + wanted + text[line.end():])
     try:
         with open(daemon_json, encoding="utf-8") as f:
             config = json.load(f)
@@ -106,22 +140,29 @@ def prepare(daemon_json):
         return
     # dockerd creates the data root itself.
     config["data-root"] = DATA_ROOT
-    directory = os.path.dirname(daemon_json) or "."
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".daemon.json.")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
-        f.write("\n")
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, daemon_json)
+    replace_file(daemon_json, json.dumps(config, indent=2) + "\n")
+
+
+def require_prepared(daemon_json, containerd_config):
+    """Refuse a guest whose stores were not moved: prepare did not run or failed."""
+    try:
+        with open(daemon_json, encoding="utf-8") as f:
+            data_root = json.load(f).get("data-root")
+        with open(containerd_config, encoding="utf-8") as f:
+            root = containerd_root(f.read()).group(0)
+    except (OSError, ValueError) as e:
+        raise Invalid(f"cannot read where Docker and containerd keep their stores: {e}") from None
+    if data_root != DATA_ROOT or root != f'root = "{CONTAINERD_ROOT}"':
+        raise Invalid("Docker's data root or containerd's root is not on encrypted scratch; the prepare step did not complete")
 
 
 def docker(docker_bin, *args, check=True):
     return subprocess.run([docker_bin, *args], check=check, stdin=subprocess.DEVNULL)
 
 
-def start(spec, docker_bin, gpu_cdi_spec, docker_socket):
+def start(spec, docker_bin, gpu_cdi_spec, docker_socket, daemon_json, containerd_config):
     """Pull the image by digest and run it, replacing any earlier container."""
+    require_prepared(daemon_json, containerd_config)
     docker(docker_bin, "pull", spec["image"])
     docker(docker_bin, "rm", "--force", CONTAINER, check=False)
     run = ["run", "--detach", "--name", CONTAINER, "--network", "host", "--restart", "unless-stopped"]
@@ -146,6 +187,7 @@ def main(argv=None):
     parser.add_argument("step", choices=["prepare", "start"])
     parser.add_argument("--pubkey", default="/run/confai/operator-pubkey")
     parser.add_argument("--daemon-json", default="/etc/docker/daemon.json")
+    parser.add_argument("--containerd-config", default="/etc/containerd/config.toml")
     parser.add_argument("--docker", default="/usr/bin/docker")
     parser.add_argument("--gpu-cdi-spec", default=GPU_CDI_SPEC)
     parser.add_argument("--docker-socket", default=DOCKER_SOCKET)
@@ -155,10 +197,10 @@ def main(argv=None):
         if spec is None:
             return 0
         if args.step == "prepare":
-            prepare(args.daemon_json)
+            prepare(args.daemon_json, args.containerd_config)
         else:
-            start(spec, args.docker, args.gpu_cdi_spec, args.docker_socket)
-    except Invalid as e:
+            start(spec, args.docker, args.gpu_cdi_spec, args.docker_socket, args.daemon_json, args.containerd_config)
+    except (Invalid, OSError) as e:
         print(f"general-purpose-oci-workload: {e}", file=sys.stderr)
         return 1
     return 0

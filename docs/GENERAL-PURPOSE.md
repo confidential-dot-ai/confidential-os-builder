@@ -161,15 +161,17 @@ only serves. The field is part of the bound line, so a verifier that checks
 the line knows whether the workload was given it.
 
 At boot, `general-purpose-oci-workload-prepare` moves Docker's data root to
-`/var/lib/docker-scratch` (encrypted scratch, or the RAM tmpfs without a
-scratch disk) before Docker starts, and `general-purpose-oci-workload` then
+`/var/lib/docker-scratch` and containerd's root, where Docker keeps images
+and containers' filesystems, to `/var/lib/containerd-scratch` (encrypted
+scratch, or the RAM tmpfs without a scratch disk) before either starts.
+`general-purpose-oci-workload` refuses to start unless both are set so, then
 pulls the image by digest and runs it as the container `confos-workload`
 with `--network host --restart unless-stopped`, adding
 `--device nvidia.com/gpu=all` on a GPU guest and the Docker socket with its
 group when the line asks for it. A failed pull is retried every
-10 s. Each boot starts from empty Docker state and pulls again, so Docker
-checks the digest on every boot and no image layer lives on the
-host-readable user-data disk.
+10 s. Each boot starts from empty Docker and containerd state and pulls again, so
+Docker checks the digest on every boot and no image layer or container
+filesystem lives on the host-readable user-data disk.
 
 **What the quote proves.** The initrd binds the exact bytes of `pubkey`, the
 workload line included, into RTMR[3] on TDX and checks them against HOSTDATA
