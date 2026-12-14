@@ -28,6 +28,13 @@ a warning.
   name as a file name under `boot-vars/`.
 
 ### Changed
+- The general-purpose CPU and GPU kernels also enable the nftables socket
+  expression (`NFT_SOCKET`) and tc's `clsact` and `prio` qdiscs, `matchall`
+  classifier and generic action (`NET_SCH_INGRESS`, `NET_SCH_PRIO`,
+  `NET_CLS_MATCHALL`, `NET_ACT_GACT`), so a workload can match rules on a
+  packet's socket and attach tc filters to its links. The base kernel is
+  unchanged. **Alters measurements** of the `general-purpose`,
+  `general-purpose-snp` and `general-purpose-gpu` images.
 - The general-purpose CPU and GPU kernels enable the nftables `fib` expression
   (`NFT_FIB_INET`, `NFT_FIB_IPV4`, `NFT_FIB_IPV6`), dummy network links
   (`DUMMY`) and fs-verity (`FS_VERITY`, without built-in signatures), so a

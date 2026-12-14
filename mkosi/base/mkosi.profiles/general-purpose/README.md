@@ -31,6 +31,8 @@ CI checks both required interfaces and the exclusions below after resolution.
 | `NFT_FIB_INET`, `NFT_FIB_IPV4`, `NFT_FIB_IPV6` enabled (selecting `NFT_FIB`) | nftables rules that match on the route lookup, such as a reverse-path check in a container network policy. | One more nftables expression on the rule-evaluation path, reached through rule management, which needs `CAP_NET_ADMIN`; user namespaces (`USER_NS=y`) grant that inside a new network namespace. Not an ingress or egress policy by itself. |
 | `DUMMY=n -> y` | Dummy network links, which workloads and their tests create on demand (`ip link add type dummy`) to stand in for an interface. The base image's `dummy.numdummies=0` still keeps a `dummy0` link from appearing at boot. | Adds a virtual link driver, reachable with `CAP_NET_ADMIN` as above. A dummy link carries no traffic off the guest. |
 | `FS_VERITY=n -> y`; `FS_VERITY_BUILTIN_SIGNATURES` stays off | Per-file integrity on ext4 filesystems made with the `verity` feature: a file is sealed once, its digest can be measured (`FS_IOC_MEASURE_VERITY`), and the kernel checks every read against it. | Adds the fs-verity ioctls and Merkle-tree verification on reads, reachable on filesystems that have the feature; sealing needs write access to the file. Unsigned fs-verity only: with no built-in signature support, a file that must carry a kernel-verified fs-verity signature cannot be sealed. |
+| `NFT_SOCKET=n -> y` (selecting `NF_SOCKET_IPV4`, `NF_SOCKET_IPV6`) | nftables rules that match on the local socket a packet belongs to, such as whether it is transparent. | One more nftables expression on the rule-evaluation path, reachable with `CAP_NET_ADMIN` as above. |
+| `NET_SCH_INGRESS`, `NET_SCH_PRIO`, `NET_CLS_MATCHALL`, `NET_ACT_GACT` `n -> y` | tc on a link: the `clsact` and `prio` qdiscs, the `matchall` classifier and the generic pass/drop action. | A tc filter acts on packets before or after the nftables hooks, so a workload with `CAP_NET_ADMIN` in a network namespace can steer or drop its own traffic outside its nftables rules. It reaches no other namespace's links. |
 
 The shared fragment also restates `NETFILTER`, `NETFILTER_XTABLES`,
 `NF_CONNTRACK`, `NF_NAT` and `IP_NF_IPTABLES`, already enabled in the base
@@ -104,15 +106,17 @@ those require the runtime and review gates below.
 
 1. Review resolved CPU/GPU configs and their dependency deltas against the
    base snapshot. Approve BPF, user namespaces, networking (including the
-   nftables `fib` expression and dummy links), io_uring and unsigned fs-verity
-   explicitly; with no built-in fs-verity signatures, a file that must carry a
-   kernel-verified signature cannot be sealed.
+   nftables `fib` and socket expressions, dummy links and tc qdiscs,
+   classifiers and actions), io_uring and unsigned fs-verity (its limit is in
+   the `FS_VERITY` row above) explicitly.
 2. Locally boot each exact candidate; validate SSH, CPU attestation against
    its manifest, mounted disk, apt/Git/PyPI, Docker bridge DNS/HTTPS and port
    publishing. Enable and measure fs-verity on a file of an ext4 filesystem
-   made with `-O verity` (the image has no `fsverity` tool), see the counter of
-   an nftables `fib` rule in a hooked chain count packets, and add a dummy
-   link. Do not approve a release based on static tests alone.
+   made with `-O verity` (the image has no `fsverity` tool), see the counters of
+   an nftables `fib` rule and a `socket` rule in hooked chains count packets,
+   add a dummy link, and see the counter of a `matchall` filter's `gact`
+   action count test traffic on a `clsact` qdisc and on a `prio` qdisc. Do not approve a
+   release based on static tests alone.
 3. GPU candidate: validate signed-driver load/latch, CC ON/Ready, encrypted
    multi-GPU mode, GPU attestation, CDI containers and NCCL at each supported
    allocation size. Validate the serving workload separately.
