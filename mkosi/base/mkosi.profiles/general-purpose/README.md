@@ -105,8 +105,7 @@ those require the runtime and review gates below.
 1. Review resolved CPU/GPU configs and their dependency deltas against the
    base snapshot. Approve BPF, user namespaces, networking (including the
    nftables `fib` expression and dummy links), io_uring and unsigned fs-verity
-   explicitly; with no built-in fs-verity signatures, a file that must carry a
-   kernel-verified signature cannot be sealed.
+   (its limit is in the `FS_VERITY` row above) explicitly.
 2. Locally boot each exact candidate; validate SSH, CPU attestation against
    its manifest, mounted disk, apt/Git/PyPI, Docker bridge DNS/HTTPS and port
    publishing. Enable and measure fs-verity on a file of an ext4 filesystem
