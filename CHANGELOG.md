@@ -28,6 +28,14 @@ a warning.
   name as a file name under `boot-vars/`.
 
 ### Changed
+- The general-purpose CPU and GPU kernels enable the nftables `fib` expression
+  (`NFT_FIB_INET`, `NFT_FIB_IPV4`, `NFT_FIB_IPV6`), dummy network links
+  (`DUMMY`) and fs-verity (`FS_VERITY`, without built-in signatures), so a
+  workload can install rulesets that match on the route lookup and create
+  dummy links, and fs-verity works on an ext4 filesystem made with the
+  `verity` feature. The base kernel is unchanged. **Alters measurements** of
+  the `general-purpose`, `general-purpose-snp` and `general-purpose-gpu`
+  images.
 - The initrd computes the binding of the `pubkey` bundle from the copy it
   stages for the guest (`/run/confai/operator-pubkey`). The digest is over
   the same bytes, so reference values for the binding do not change.
