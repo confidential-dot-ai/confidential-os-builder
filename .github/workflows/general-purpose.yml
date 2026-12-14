@@ -176,8 +176,11 @@ jobs:
           grep -qx 'CONFIG_BRIDGE_NETFILTER=y' "$CONFIG"
           grep -qx 'CONFIG_NETFILTER_XT_NAT=y' "$CONFIG"
           grep -qx 'CONFIG_IO_URING=y' "$CONFIG"
+          grep -qx 'CONFIG_NFT_FIB_INET=y' "$CONFIG"
+          grep -qx 'CONFIG_DUMMY=y' "$CONFIG"
+          grep -qx 'CONFIG_FS_VERITY=y' "$CONFIG"
           grep -qx 'CONFIG_MSEAL_SYSTEM_MAPPINGS=y' "$CONFIG"
-          for symbol in CHECKPOINT_RESTORE KCMP USERFAULTFD FUSE_FS TUN; do
+          for symbol in CHECKPOINT_RESTORE KCMP USERFAULTFD FUSE_FS TUN FS_VERITY_BUILTIN_SIGNATURES; do
             grep -qx "# CONFIG_${symbol} is not set" "$CONFIG"
           done
 
