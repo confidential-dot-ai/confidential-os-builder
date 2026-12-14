@@ -139,7 +139,7 @@ printf '%s %s %s %s\\n' "$NCCL_NVLS_ENABLE" "$NCCL_CUMEM_HOST_ENABLE" "$NCCL_ENV
             self.assertIn(f"CONFIG_{symbol}=y", workload)
         shared = (ROOT / "kernel/general-purpose.config").read_text()
         self.assertTrue((ROOT / "kernel/general-purpose-gpu.config").read_text().endswith(shared))
-        for symbol in ("CHECKPOINT_RESTORE", "KCMP", "USERFAULTFD", "FUSE_FS", "TUN"):
+        for symbol in ("CHECKPOINT_RESTORE", "KCMP", "USERFAULTFD", "FUSE_FS", "TUN", "FS_VERITY_BUILTIN_SIGNATURES"):
             self.assertIn(f"# CONFIG_{symbol} is not set", shared)
         self.assertIn("CONFIG_MSEAL_SYSTEM_MAPPINGS=y", shared)
         self.assertNotIn("CONFIG_MODULES=y", shared)
