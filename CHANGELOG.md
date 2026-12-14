@@ -28,6 +28,11 @@ a warning.
   name as a file name under `boot-vars/`.
 
 ### Changed
+- Base and initrd apt snapshots advance from `20261206T000000Z` to
+  `20261214T000000Z`, picking up `dbus` 1.16.2-2ubuntu4.1 (CVE-2026-143951),
+  `glibc` 2.43-2ubuntu2.8 (CVE-2026-136270), `shadow` 1:4.17.4-2ubuntu3.1
+  (CVE-2023-29383), and `expat` 2.7.4-1ubuntu0.5 (CVE-2026-139881). Host
+  build deps follow the base pin. **Alters measurements** of every image.
 - The initrd computes the binding of the `pubkey` bundle from the copy it
   stages for the guest (`/run/confai/operator-pubkey`). The digest is over
   the same bytes, so reference values for the binding do not change.
