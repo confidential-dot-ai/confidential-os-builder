@@ -29,7 +29,7 @@ CI checks both required interfaces and the exclusions below after resolution.
 | `NETFILTER_ADVANCED=n -> y`, `NF_TABLES=n -> y`; `NF_TABLES_INET`, `NF_TABLES_BRIDGE`, `NFT_CT`, `NFT_NAT`, `NFT_MASQ`, `NFT_REDIR`, `NFT_COMPAT`, `NETFILTER_XT_NAT`, `BRIDGE_NETFILTER`, `NF_CONNTRACK_BRIDGE`, `NETFILTER_XT_TARGET_REDIRECT`, `NETFILTER_XT_MATCH_COMMENT`, `NETFILTER_XT_MATCH_MULTIPORT`, `NETFILTER_XT_MATCH_IPRANGE` enabled | nft-backed iptables rules, NAT, published ports and bridge filtering. | More packet parsers and privileged rule-management paths. These are not an ingress or egress policy. Keep Docker's daemon socket private; protect exposed application services. `NETFILTER_XTABLES_LEGACY` remains disabled. |
 | `IO_URING=n -> y` | Async-I/O application compatibility, **not needed merely to start Docker**. | Removes the base's compile-time exclusion of an unprivileged syscall family. Docker's default seccomp policy remains applicable but is not a guest-wide fence, and guest root can opt out. Kernel lockdown does not remove this attack surface. This is an explicit compatibility tradeoff requiring approval. |
 | `NFT_FIB_INET`, `NFT_FIB_IPV4`, `NFT_FIB_IPV6` enabled (selecting `NFT_FIB`) | nftables rules that match on the route lookup, such as a reverse-path check in a container network policy. | One more nftables expression on the rule-evaluation path, reached through rule management, which needs `CAP_NET_ADMIN`; user namespaces (`USER_NS=y`) grant that inside a new network namespace. Not an ingress or egress policy by itself. |
-| `DUMMY=n -> y` | Dummy network links, which network tooling and tests create to stand in for an interface. | Adds a virtual link driver, reachable with `CAP_NET_ADMIN` as above. A dummy link carries no traffic off the guest. |
+| `DUMMY=n -> y` | Dummy network links, which workloads and their tests create on demand (`ip link add type dummy`) to stand in for an interface. The base image's `dummy.numdummies=0` still keeps a `dummy0` link from appearing at boot. | Adds a virtual link driver, reachable with `CAP_NET_ADMIN` as above. A dummy link carries no traffic off the guest. |
 | `FS_VERITY=n -> y`; `FS_VERITY_BUILTIN_SIGNATURES` stays off | Per-file integrity on ext4 filesystems made with the `verity` feature: a file is sealed once, its digest can be measured (`FS_IOC_MEASURE_VERITY`), and the kernel checks every read against it. | Adds the fs-verity ioctls and Merkle-tree verification on reads, reachable on filesystems that have the feature; sealing needs write access to the file. Unsigned fs-verity only: with no built-in signature support, a file that must carry a kernel-verified fs-verity signature cannot be sealed. |
 
 The shared fragment also restates `NETFILTER`, `NETFILTER_XTABLES`,
@@ -103,10 +103,16 @@ Candidate publication is not approval for stable release or customer handoff;
 those require the runtime and review gates below.
 
 1. Review resolved CPU/GPU configs and their dependency deltas against the
-   base snapshot. Approve BPF, user namespaces, networking and io_uring explicitly.
+   base snapshot. Approve BPF, user namespaces, networking (including the
+   nftables `fib` expression and dummy links), io_uring and unsigned fs-verity
+   explicitly; with no built-in fs-verity signatures, a file that must carry a
+   kernel-verified signature cannot be sealed.
 2. Locally boot each exact candidate; validate SSH, CPU attestation against
    its manifest, mounted disk, apt/Git/PyPI, Docker bridge DNS/HTTPS and port
-   publishing. Do not approve a release based on static tests alone.
+   publishing. Enable and measure fs-verity on a file of an ext4 filesystem
+   made with `-O verity` (the image has no `fsverity` tool), see the counter of
+   an nftables `fib` rule in a hooked chain count packets, and add a dummy
+   link. Do not approve a release based on static tests alone.
 3. GPU candidate: validate signed-driver load/latch, CC ON/Ready, encrypted
    multi-GPU mode, GPU attestation, CDI containers and NCCL at each supported
    allocation size. Validate the serving workload separately.
