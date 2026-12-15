@@ -26,8 +26,27 @@ a warning.
 - `tdx-measure extract-platform` fails on a CCEL boot variable whose name
   is not `BootOrder` or `Boot####` (upper-case hex), instead of using that
   name as a file name under `boot-vars/`.
+- Update the Rust dependencies in all three lockfiles to their latest
+  semver-compatible versions. `serde_json` 1.0.157 fixes RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659, and the yanked `pin-project-lite`
+  0.2.17 becomes 0.2.19.
 
 ### Changed
+- The general-purpose CPU and GPU kernels also enable the nftables socket
+  expression (`NFT_SOCKET`) and tc's `clsact` and `prio` qdiscs, `matchall`
+  classifier and generic action (`NET_SCH_INGRESS`, `NET_SCH_PRIO`,
+  `NET_CLS_MATCHALL`, `NET_ACT_GACT`), so a workload can match rules on a
+  packet's socket and attach tc filters to its links. The base kernel is
+  unchanged. **Alters measurements** of the `general-purpose`,
+  `general-purpose-snp` and `general-purpose-gpu` images.
+- The general-purpose CPU and GPU kernels enable the nftables `fib` expression
+  (`NFT_FIB_INET`, `NFT_FIB_IPV4`, `NFT_FIB_IPV6`), dummy network links
+  (`DUMMY`) and fs-verity (`FS_VERITY`, without built-in signatures), so a
+  workload can install rulesets that match on the route lookup and create
+  dummy links, and fs-verity works on an ext4 filesystem made with the
+  `verity` feature. The base kernel is unchanged. **Alters measurements** of
+  the `general-purpose`, `general-purpose-snp` and `general-purpose-gpu`
+  images.
 - Base and initrd apt snapshots advance from `20261206T000000Z` to
   `20261214T000000Z`, picking up `dbus` 1.16.2-2ubuntu4.1 (CVE-2026-143951),
   `glibc` 2.43-2ubuntu2.8 (CVE-2026-136270), `shadow` 1:4.17.4-2ubuntu3.1
