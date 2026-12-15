@@ -11,10 +11,25 @@ a warning.
 
 ## [Unreleased]
 
+### Added
+- A launch-bound OCI workload may ask for the guest's Docker socket:
+  `"docker": true` in the `# confos-oci-workload/v1` line mounts
+  `/var/run/docker.sock` into `confos-workload` and adds the socket's group
+  to it, for a workload that builds images or starts other containers.
+  Access to the socket is guest-root-equivalent. The field is inside the
+  bytes bound into RTMR[3]/HOSTDATA, so a verifier that checks the exact
+  line it expects accepts or refuses a launch by it. Lines without the
+  field run as before. **Alters measurements** of the `general-purpose` and
+  `general-purpose-gpu` images.
+
 ### Fixed
 - `tdx-measure extract-platform` fails on a CCEL boot variable whose name
   is not `BootOrder` or `Boot####` (upper-case hex), instead of using that
   name as a file name under `boot-vars/`.
+- Update the Rust dependencies in all three lockfiles to their latest
+  semver-compatible versions. `serde_json` 1.0.157 fixes RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659, and the yanked `pin-project-lite`
+  0.2.17 becomes 0.2.19.
 
 ### Changed
 - The `ssh` profile installs OpenSSH 10.6p2 instead of Ubuntu's 10.2p1. The
@@ -33,6 +48,25 @@ a warning.
   `sshd_config.d` file that sorts before `50-pq-kex.conf`.
   General-purpose guests still make only RSA, ECDSA and Ed25519 host keys.
   **Changes measurements** of every image that uses the `ssh` profile.
+- The general-purpose CPU and GPU kernels also enable the nftables socket
+  expression (`NFT_SOCKET`) and tc's `clsact` and `prio` qdiscs, `matchall`
+  classifier and generic action (`NET_SCH_INGRESS`, `NET_SCH_PRIO`,
+  `NET_CLS_MATCHALL`, `NET_ACT_GACT`), so a workload can match rules on a
+  packet's socket and attach tc filters to its links. The base kernel is
+  unchanged. **Alters measurements** of the `general-purpose`,
+  `general-purpose-snp` and `general-purpose-gpu` images.
+- The general-purpose CPU and GPU kernels enable the nftables `fib` expression
+  (`NFT_FIB_INET`, `NFT_FIB_IPV4`, `NFT_FIB_IPV6`), dummy network links
+  (`DUMMY`) and fs-verity (`FS_VERITY`, without built-in signatures), so a
+  workload can install rulesets that match on the route lookup and create
+  dummy links, and fs-verity works on an ext4 filesystem made with the
+  `verity` feature. The base kernel is unchanged. **Alters measurements** of
+  the `general-purpose`, `general-purpose-snp` and `general-purpose-gpu`
+  images.
+- The initrd computes the binding of the `pubkey` bundle from the copy it
+  stages for the guest (`/run/confai/operator-pubkey`). The digest is over
+  the same bytes, so reference values for the binding do not change.
+  **Alters measurements** of every image, as the initrd changes.
 - Bump the shared guest kernel from Linux 6.18.65 to 6.18.67 for the base,
   general-purpose CPU and general-purpose GPU images. The trusted-AML and
   SEV-SNP measurement-register patches apply unchanged; 6.18.66 and 6.18.67

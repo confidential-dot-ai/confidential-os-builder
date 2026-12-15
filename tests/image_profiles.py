@@ -135,11 +135,11 @@ printf '%s %s %s %s\\n' "$NCCL_NVLS_ENABLE" "$NCCL_CUMEM_HOST_ENABLE" "$NCCL_ENV
         for line in (ROOT / "kernel/gpu.config").read_text().splitlines():
             if line.startswith("CONFIG_") or (line.startswith("# CONFIG_") and line.endswith(" is not set")):
                 self.assertIn(line, workload)
-        for symbol in ("BPF_SYSCALL", "BPF_JIT_ALWAYS_ON", "BPF_UNPRIV_DEFAULT_OFF", "CGROUP_BPF", "USER_NS", "VETH", "BRIDGE", "NF_TABLES", "IO_URING"):
+        for symbol in ("BPF_SYSCALL", "BPF_JIT_ALWAYS_ON", "BPF_UNPRIV_DEFAULT_OFF", "CGROUP_BPF", "USER_NS", "VETH", "BRIDGE", "NF_TABLES", "IO_URING", "NFT_FIB_INET", "DUMMY", "FS_VERITY", "NFT_SOCKET", "NET_SCH_INGRESS", "NET_SCH_PRIO", "NET_CLS_MATCHALL", "NET_ACT_GACT"):
             self.assertIn(f"CONFIG_{symbol}=y", workload)
         shared = (ROOT / "kernel/general-purpose.config").read_text()
         self.assertTrue((ROOT / "kernel/general-purpose-gpu.config").read_text().endswith(shared))
-        for symbol in ("CHECKPOINT_RESTORE", "KCMP", "USERFAULTFD", "FUSE_FS", "TUN"):
+        for symbol in ("CHECKPOINT_RESTORE", "KCMP", "USERFAULTFD", "FUSE_FS", "TUN", "FS_VERITY_BUILTIN_SIGNATURES"):
             self.assertIn(f"# CONFIG_{symbol} is not set", shared)
         self.assertIn("CONFIG_MSEAL_SYSTEM_MAPPINGS=y", shared)
         self.assertNotIn("CONFIG_MODULES=y", shared)
@@ -435,9 +435,9 @@ class GpuMetricsTests(unittest.TestCase):
 
     def test_exporter_is_staged_by_digest_and_only_in_this_recipe(self):
         sync = (PROFILE / "mkosi.sync").read_text()
-        for layer in ("6eec2288f04d592e7a987cae225129b67a5dcad0e8aee5fea156ee31689b628d",
-                      "97f08c823d26f6cdddea9994b932ce7dc16d9b61c0441aec31fd6475e498f169",
-                      "c58be49ed8afc0e93f37fd7d370d7b23b1e4a2f70e1acd491801480096dc1cfa"):
+        for layer in ("5b4258b04689de4963e497d4712ea3a8fb0006a8296c2b51669c096632d741a6",
+                      "95134433e896405b110c201e06d5416ee5e99840e67c0934d41b0cab97728e63",
+                      "55a9651f125c643f945b9c70994f41ef41aafd9747470fd6c6bb4cb57d9accfb"):
             self.assertIn(layer, sync)
         self.assertIn('echo "$digest  $output" | sha256sum --check --status', sync)
         gpu = ROOT / "mkosi/base/mkosi.profiles/gpu"
