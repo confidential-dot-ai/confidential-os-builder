@@ -380,9 +380,9 @@ class GpuMetricsTests(unittest.TestCase):
 
     def test_exporter_is_staged_by_digest_and_only_in_this_recipe(self):
         sync = (PROFILE / "mkosi.sync").read_text()
-        for layer in ("6eec2288f04d592e7a987cae225129b67a5dcad0e8aee5fea156ee31689b628d",
-                      "97f08c823d26f6cdddea9994b932ce7dc16d9b61c0441aec31fd6475e498f169",
-                      "c58be49ed8afc0e93f37fd7d370d7b23b1e4a2f70e1acd491801480096dc1cfa"):
+        for layer in ("5b4258b04689de4963e497d4712ea3a8fb0006a8296c2b51669c096632d741a6",
+                      "95134433e896405b110c201e06d5416ee5e99840e67c0934d41b0cab97728e63",
+                      "55a9651f125c643f945b9c70994f41ef41aafd9747470fd6c6bb4cb57d9accfb"):
             self.assertIn(layer, sync)
         self.assertIn('echo "$digest  $output" | sha256sum --check --status', sync)
         gpu = ROOT / "mkosi/base/mkosi.profiles/gpu"
