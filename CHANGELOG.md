@@ -47,6 +47,14 @@ a warning.
   `verity` feature. The base kernel is unchanged. **Alters measurements** of
   the `general-purpose`, `general-purpose-snp` and `general-purpose-gpu`
   images.
+- Base and initrd apt snapshots advance from `20261206T000000Z` to
+  `20261215T000000Z`, picking up `dbus` 1.16.2-2ubuntu4.1 (CVE-2026-143951),
+  `glibc` 2.43-2ubuntu2.8 (CVE-2026-136270), `shadow` 1:4.17.4-2ubuntu3.1
+  (CVE-2023-29383), `expat` 2.7.4-1ubuntu0.5 (CVE-2026-139881),
+  `rust-coreutils` 0.10.0-1ubuntu2~26.04.2 (CVE-2026-35370), `binutils`
+  2.46-3ubuntu2.2 (CVE-2026-140038) and `libarchive` 3.8.5-1ubuntu2.4
+  (CVE-2026-17591). Host build deps follow the base pin. **Alters
+  measurements** of every image.
 - The initrd computes the binding of the `pubkey` bundle from the copy it
   stages for the guest (`/run/confai/operator-pubkey`). The digest is over
   the same bytes, so reference values for the binding do not change.
