@@ -73,6 +73,44 @@ Two guards keep this fail-closed: `bin/lint` asserts the config shape
 fetch from a live ubuntu.com mirror — config presence alone has failed
 open before.
 
+### OpenSSH
+
+The `ssh` profile does not install Ubuntu's OpenSSH. It builds the Debian
+source package named in `mkosi/base/mkosi.profiles/ssh/openssh.version`
+inside the image build:
+
+- `mkosi.sync` fetches each file from `deb.debian.org`, falling back to the
+  pinned `snapshot.debian.org` timestamp when the pool no longer serves it.
+  This fetch is outside `snapshot.ubuntu.com`, the live-Ubuntu-mirror guard,
+  and `bin/mirror-apt-snapshot` (the Debian files are not mirrored to Azure
+  Blob Storage). Integrity rests on the reviewed `openssh.version` `.dsc`
+  SHA-256 and the SHA-256s the `.dsc` lists for the other files, verified in
+  `mkosi.sync` and again by `dpkg-source`.
+- `mkosi.build.chroot` builds the binaries without network, with build
+  dependencies from the pinned Ubuntu snapshot, a fixed build path, and
+  `TZ=UTC` / `LC_ALL=C.UTF-8`. `VolatilePackages=` installs them.
+- `mkosi.postinst.chroot` fails the build unless `openssh-client`,
+  `openssh-common`, `openssh-server` and `openssh-sftp-server` are all at the
+  pinned version, runs `sshd -t`, and removes `/etc/ssh/ssh_host_*` for
+  reproducibility (matching `mkosi.finalize`).
+
+Snapshot bumps do not update OpenSSH. The `pin watch` workflow runs
+`.github/scripts/openssh-source` weekly. When Debian unstable has a newer
+upload, the script checks the `.dsc` signature against the tag2upload key
+and the upstream tarball signature against the OpenSSH release key, and
+verifies that Debian's orig tarball matches upstream, before opening a bump
+PR. Both keys live in `.github/keys/`.
+
+**Trust boundary:** the two signatures prove that Debian uploaded the `.dsc`
+and that its `.orig` tarball holds the upstream release unchanged; they do
+not verify `debian/` against any upstream reference, and the bump PR diff
+only changes `openssh.version`. Before merging a bump PR, review the Debian
+changelog and `debian/` diff (via `debdiff` or Salsa) and re-check
+`BuildPackages=` against `debian/control`. An upload signed with a
+maintainer's personal key fails the script and must be verified by hand
+with `gpgv` against `debian-keyring`, with the signer noted in the PR (see
+`.github/keys/README.md`).
+
 ### Host toolchain pinning
 
 The build host's own toolchain shapes measured bytes too (#36): `ovmf`
