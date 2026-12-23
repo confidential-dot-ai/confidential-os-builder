@@ -31,6 +31,15 @@ a warning.
   unchanged. Networks kept on the user-data disk from an earlier image keep
   their MTU until recreated. **Alters measurements** of the `general-purpose` and
   `general-purpose-gpu` images.
+- A launch-bound OCI workload's Docker volumes are on the encrypted scratch
+  filesystem itself: with a scratch disk, `general-purpose-oci-workload-prepare`
+  binds a directory of it at `/var/lib/docker-scratch`, Docker's data root,
+  whose path is unchanged. On the `/var` overlay a volume could not hold the
+  overlays of a container runtime nested in a container, so a Kubernetes node
+  run as a container started no pod. The workload refuses to start when the
+  data root is not on that filesystem. Without a scratch disk nothing changes.
+  **Alters measurements** of the `general-purpose`, `general-purpose-snp` and
+  `general-purpose-gpu` images.
 - `tdx-measure extract-platform` fails on a CCEL boot variable whose name
   is not `BootOrder` or `Boot####` (upper-case hex), instead of using that
   name as a file name under `boot-vars/`.

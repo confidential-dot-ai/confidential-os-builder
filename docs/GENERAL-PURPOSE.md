@@ -166,17 +166,22 @@ device, such as the TEE's quote device, or any mount. Leave it out for a workloa
 only serves. The field is part of the bound line, so a verifier that checks
 the line knows whether the workload was given it.
 
-At boot, `general-purpose-oci-workload-prepare` moves Docker's data root to
-`/var/lib/docker-scratch` (encrypted scratch, or the RAM tmpfs without a
-scratch disk) and containerd's root, where Docker keeps images and
-containers' filesystems, to `/run/general-purpose-oci-workload/scratch/containerd`
-before either starts. With a scratch disk that path is the encrypted scratch
-filesystem itself, mounted there, because `/var` is an overlay and cannot
-hold containers' own overlays; without one it is the RAM tmpfs `/run`: images
+At boot, `general-purpose-oci-workload-prepare` moves Docker's data root,
+which holds its volumes, to `/var/lib/docker-scratch` and containerd's root,
+where Docker keeps images and containers' filesystems, to
+`/run/general-purpose-oci-workload/scratch/containerd` before either starts.
+With a scratch disk both are on the encrypted scratch filesystem itself,
+mounted at `/run/general-purpose-oci-workload/scratch`, with its `docker`
+directory bound at the data root. `/var` is an overlay and cannot hold
+containers' own overlays, nor those of a container runtime that keeps its
+store in a volume, as a Kubernetes node run in a container does. Without a
+scratch disk containerd's root is on the RAM tmpfs `/run`: images
 and containers' filesystems then share its 20% of the guest's memory, and
 because `/run` is mounted `nosuid,nodev`, setuid programs in a container gain
-nothing. A guest that runs large images, or ones that rely on setuid
-programs, needs the scratch disk.
+nothing. Docker's data root then stays on the `/var` overlay, itself in
+memory, where a nested runtime's overlays cannot be mounted. A guest that
+runs large images, ones that rely on setuid programs, or a container runtime
+inside a container needs the scratch disk.
 
 Both daemons require that step. When it fails (the mount, or a containerd
 configuration without exactly one top-level `root`), neither starts for that
