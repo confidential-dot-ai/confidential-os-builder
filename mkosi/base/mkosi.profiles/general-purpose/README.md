@@ -34,6 +34,7 @@ CI checks both required interfaces and the exclusions below after resolution.
 | `NFT_SOCKET=n -> y` (selecting `NF_SOCKET_IPV4`, `NF_SOCKET_IPV6`) | nftables rules that match on the local socket a packet belongs to, such as whether it is transparent. | One more nftables expression on the rule-evaluation path, reachable with `CAP_NET_ADMIN` as above. |
 | `NET_SCH_INGRESS`, `NET_SCH_PRIO`, `NET_CLS_MATCHALL`, `NET_ACT_GACT` `n -> y` | tc on a link: the `clsact` and `prio` qdiscs, the `matchall` classifier and the generic pass/drop action. | A tc filter acts on packets before or after the nftables hooks, so a workload with `CAP_NET_ADMIN` in a network namespace can steer or drop its own traffic outside its nftables rules. It reaches no other namespace's links. |
 | `IP_NF_TARGET_REJECT`, `IP6_NF_TARGET_REJECT`, `NFT_REJECT` `n -> y` (the last resolving `NFT_REJECT_INET`, `NFT_REJECT_IPV4`, `NFT_REJECT_IPV6`; `NFT_BRIDGE_REJECT` stays off) | Rules that refuse a connection with a TCP reset or an ICMP error instead of dropping it: the xtables `REJECT` target, which `iptables-nft` loads through `NFT_COMPAT`, and the nftables `reject` expression in the `ip`, `ip6` and `inet` families. kube-proxy writes such a rule for every Service that has no endpoints, and without the target its whole ruleset fails to load, so no Service address works in a Kubernetes node run as a container. | The reject code itself (`NF_REJECT_IPV4`, `NF_REJECT_IPV6`) was already built in; this adds the two ways for a rule to reach it, with `CAP_NET_ADMIN` as above. A reject rule makes the guest send a reset or an ICMP error in answer to a matching packet, only in the namespace whose ruleset holds it. |
+| `NETFILTER_XT_MATCH_STATISTIC=n -> y` | The xtables `statistic` match, which lets a rule apply to a random share or to every nth packet. kube-proxy picks an endpoint with it for every Service that has two or more, and its ruleset fails to load without it. | One more match on the rule-evaluation path, reachable with `CAP_NET_ADMIN` as above. |
 
 The shared fragment also restates `NETFILTER`, `NETFILTER_XTABLES`,
 `NF_CONNTRACK`, `NF_NAT` and `IP_NF_IPTABLES`, already enabled in the base
@@ -107,7 +108,8 @@ those require the runtime and review gates below.
 
 1. Review resolved CPU/GPU configs and their dependency deltas against the
    base snapshot. Approve BPF, user namespaces, networking (including the
-   nftables `fib`, socket and reject expressions, the xtables `REJECT` target,
+   nftables `fib`, socket and reject expressions, the xtables `REJECT` target
+   and `statistic` match,
    dummy links and tc qdiscs,
    classifiers and actions), io_uring and unsigned fs-verity (its limit is in
    the `FS_VERITY` row above) explicitly.
@@ -118,7 +120,8 @@ those require the runtime and review gates below.
    an nftables `fib` rule and a `socket` rule in hooked chains count packets,
    add a dummy link, see a connection to a port that an `iptables -j REJECT
    --reject-with tcp-reset` rule and an nftables `reject with tcp reset` rule
-   each cover refused at once, and see the counter of a `matchall` filter's `gact`
+   each cover refused at once, add an `iptables -m statistic --mode random` rule,
+   and see the counter of a `matchall` filter's `gact`
    action count test traffic on a `clsact` qdisc and on a `prio` qdisc. Do not approve a
    release based on static tests alone.
 3. GPU candidate: validate signed-driver load/latch, CC ON/Ready, encrypted
