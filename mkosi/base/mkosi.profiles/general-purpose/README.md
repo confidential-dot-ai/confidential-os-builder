@@ -33,6 +33,7 @@ CI checks both required interfaces and the exclusions below after resolution.
 | `FS_VERITY=n -> y`; `FS_VERITY_BUILTIN_SIGNATURES` stays off | Per-file integrity on ext4 filesystems made with the `verity` feature: a file is sealed once, its digest can be measured (`FS_IOC_MEASURE_VERITY`), and the kernel checks every read against it. | Adds the fs-verity ioctls and Merkle-tree verification on reads, reachable on filesystems that have the feature; sealing needs write access to the file. Unsigned fs-verity only: with no built-in signature support, a file that must carry a kernel-verified fs-verity signature cannot be sealed. |
 | `NFT_SOCKET=n -> y` (selecting `NF_SOCKET_IPV4`, `NF_SOCKET_IPV6`) | nftables rules that match on the local socket a packet belongs to, such as whether it is transparent. | One more nftables expression on the rule-evaluation path, reachable with `CAP_NET_ADMIN` as above. |
 | `NET_SCH_INGRESS`, `NET_SCH_PRIO`, `NET_CLS_MATCHALL`, `NET_ACT_GACT` `n -> y` | tc on a link: the `clsact` and `prio` qdiscs, the `matchall` classifier and the generic pass/drop action. | A tc filter acts on packets before or after the nftables hooks, so a workload with `CAP_NET_ADMIN` in a network namespace can steer or drop its own traffic outside its nftables rules. It reaches no other namespace's links. |
+| `IP_NF_TARGET_REJECT`, `IP6_NF_TARGET_REJECT`, `NFT_REJECT` `n -> y` | Rules that refuse a connection with a TCP reset or an ICMP error instead of dropping it: the xtables `REJECT` target, which `iptables-nft` loads through `NFT_COMPAT`, and the nftables `reject` expression. kube-proxy writes such a rule for every Service that has no endpoints, and without the target its whole ruleset fails to load, so no Service address works in a Kubernetes node run as a container. | The reject code itself (`NF_REJECT_IPV4`, `NF_REJECT_IPV6`) was already built in; this adds the two ways for a rule to reach it, with `CAP_NET_ADMIN` as above. A reject rule makes the guest send a reset or an ICMP error in answer to a matching packet, only in the namespace whose ruleset holds it. |
 
 The shared fragment also restates `NETFILTER`, `NETFILTER_XTABLES`,
 `NF_CONNTRACK`, `NF_NAT` and `IP_NF_IPTABLES`, already enabled in the base
@@ -106,7 +107,8 @@ those require the runtime and review gates below.
 
 1. Review resolved CPU/GPU configs and their dependency deltas against the
    base snapshot. Approve BPF, user namespaces, networking (including the
-   nftables `fib` and socket expressions, dummy links and tc qdiscs,
+   nftables `fib`, socket and reject expressions, the xtables `REJECT` target,
+   dummy links and tc qdiscs,
    classifiers and actions), io_uring and unsigned fs-verity (its limit is in
    the `FS_VERITY` row above) explicitly.
 2. Locally boot each exact candidate; validate SSH, CPU attestation against
@@ -114,7 +116,9 @@ those require the runtime and review gates below.
    publishing. Enable and measure fs-verity on a file of an ext4 filesystem
    made with `-O verity` (the image has no `fsverity` tool), see the counters of
    an nftables `fib` rule and a `socket` rule in hooked chains count packets,
-   add a dummy link, and see the counter of a `matchall` filter's `gact`
+   add a dummy link, see a connection to a port that an `iptables -j REJECT
+   --reject-with tcp-reset` rule and an nftables `reject with tcp reset` rule
+   each cover refused at once, and see the counter of a `matchall` filter's `gact`
    action count test traffic on a `clsact` qdisc and on a `prio` qdisc. Do not approve a
    release based on static tests alone.
 3. GPU candidate: validate signed-driver load/latch, CC ON/Ready, encrypted

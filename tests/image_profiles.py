@@ -135,7 +135,7 @@ printf '%s %s %s %s\\n' "$NCCL_NVLS_ENABLE" "$NCCL_CUMEM_HOST_ENABLE" "$NCCL_ENV
         for line in (ROOT / "kernel/gpu.config").read_text().splitlines():
             if line.startswith("CONFIG_") or (line.startswith("# CONFIG_") and line.endswith(" is not set")):
                 self.assertIn(line, workload)
-        for symbol in ("BPF_SYSCALL", "BPF_JIT_ALWAYS_ON", "BPF_UNPRIV_DEFAULT_OFF", "CGROUP_BPF", "USER_NS", "VETH", "BRIDGE", "NF_TABLES", "IO_URING", "NFT_FIB_INET", "DUMMY", "FS_VERITY", "NFT_SOCKET", "NET_SCH_INGRESS", "NET_SCH_PRIO", "NET_CLS_MATCHALL", "NET_ACT_GACT"):
+        for symbol in ("BPF_SYSCALL", "BPF_JIT_ALWAYS_ON", "BPF_UNPRIV_DEFAULT_OFF", "CGROUP_BPF", "USER_NS", "VETH", "BRIDGE", "NF_TABLES", "IO_URING", "NFT_FIB_INET", "DUMMY", "FS_VERITY", "NFT_SOCKET", "NET_SCH_INGRESS", "NET_SCH_PRIO", "NET_CLS_MATCHALL", "NET_ACT_GACT", "IP_NF_TARGET_REJECT", "IP6_NF_TARGET_REJECT", "NFT_REJECT"):
             self.assertIn(f"CONFIG_{symbol}=y", workload)
         shared = (ROOT / "kernel/general-purpose.config").read_text()
         self.assertTrue((ROOT / "kernel/general-purpose-gpu.config").read_text().endswith(shared))
