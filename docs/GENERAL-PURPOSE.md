@@ -287,6 +287,10 @@ gpu-container-check
 run-nccl-smoke /var/lib/user-data/results/$(date -u +%Y%m%dT%H%M%SZ)
 ```
 
+With an [OCI workload](#oci-workloads), `container-runtime-check` and
+`gpu-container-check` do not need user-data. If the disk is absent or locked,
+skip `findmnt` and `df`, and run `run-nccl-smoke` without a path.
+
 `general-purpose-gpu-check` compares B200/B300 PCI devices to initialized GPUs,
 requires CC ON and Ready, rejects devtools and requires NVLE for multi-GPU
 guests. `CONFOS_EXPECTED_GPUS=8 general-purpose-gpu-check` adds an explicit allocation
