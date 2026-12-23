@@ -56,7 +56,8 @@ service behind a private CA:
 - `url`: an `https` URL with a host and no user info, query or fragment, at
   most 512 bytes. It starts with `https://` in lower case; a port, when
   present, is 1 to 65535. The guest also refuses `&` and any character JSON
-  would escape, so the line reads the same from any JSON encoder.
+  would escape. Write `/` as is: the guest refuses `\/`, which some encoders
+  emit by default.
 - `key`: the key's name at the service, 1 to 128 characters of
   `[A-Za-z0-9._-]`, never `.` or `..`.
 - `releaseKeys`: 1 to 4 distinct Ed25519 public keys, each the standard
@@ -113,8 +114,10 @@ SubjectPublicKeyInfo of the RSA key. It then sends `POST <url>` with
 
 `attestation` is attestation-api's answer as it gave it, the same object the
 attest port relays. It carries CPU evidence only, also on a GPU image: the
-guest never asks for GPU evidence, so a service must not require it. There is no server nonce: a replayed request only yields
-a key wrapped to a private key that exists in one guest's memory.
+guest never asks for GPU evidence, so a service must not require it. The
+guest sends up to 2 MiB of it. [Verifying](VERIFYING.md) covers the quote and
+the reference measurements. There is no server nonce: a replayed request only
+yields a key wrapped to a private key that exists in one guest's memory.
 
 ### Answer
 
@@ -138,7 +141,7 @@ line has `"init":true`.
 ### Launch binding
 
 A service recomputes the launch binding from **its own copy** of the
-`pubkey` file:
+`pubkey` file, byte for byte, final newline included:
 
 - TDX: `RTMR[3] = SHA-384(48 zero bytes || SHA-384(file))`.
 - SNP: `HOST_DATA = SHA-256(file)`.
@@ -160,6 +163,11 @@ Release the key only when all of these hold:
 
 Then wrap the key to `publicKey`, sign, and answer. Keep the release private
 key as safe as the disk keys: whoever holds it can hand a guest any key.
+
+The quote identifies the guest, not the process that asked. Any process that
+reaches attestation-api on the guest's loopback can request the key, including
+an [OCI workload](GENERAL-PURPOSE.md#oci-workloads), which uses the host
+network. Run only workloads you trust with the disk key.
 
 Anyone who can launch a genuine guest with the same image and `pubkey` file
 gets the key released into that guest's memory. Put only your own SSH keys in
@@ -186,7 +194,11 @@ disk.
   `confos-user-data lock`, then unlock by hand or run
   `systemctl restart general-purpose-user-data-key`.
 - A stop waits for a running `confos-user-data` to finish, so a shutdown
-  never interrupts `init` mid-format.
+  never interrupts `init` mid-format. If `init` fails after formatting, the
+  disk reads as `locked` but holds no filesystem, and every unlock fails. Run
+  `confos-user-data init --wipe` by hand with the same key.
+- To keep the disk locked by hand while the fetcher still retries, stop
+  `general-purpose-user-data-key` first.
 - HTTPS uses the line's `ca` or else the system CA store, a 30 s timeout
   for the whole exchange, no redirects and no proxy. Each address of the
   host gets 10 s to connect, so a dead address leaves time for the next.

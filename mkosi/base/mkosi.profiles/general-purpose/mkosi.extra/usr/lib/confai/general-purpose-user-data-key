@@ -40,7 +40,7 @@ import urllib.parse
 MARKER = "# confos-user-data-key/v1 "
 # A line that names this format in any spelling counts, so a malformed one
 # is refused rather than ignored.
-MARKER_LIKE = re.compile(r"#\s*confos-user-data-key/v1(?![0-9A-Za-z])")
+MARKER_LIKE = re.compile(r"[ \t]*#\s*confos-user-data-key/v1(?![0-9A-Za-z])")
 REPORT_LABEL = b"confos/user-data-key/v1"
 SIGNATURE_LABEL = b"confos-user-data-key-release/v1\0"
 REQUEST_VERSION = "confos-user-data-key-request/v1"
@@ -403,9 +403,10 @@ def disk_state(args) -> str:
 
 def attempt(args, line: dict, command: str) -> bool:
     """Fetch the key and pipe it to confos-user-data; whether that succeeded."""
-    workdir = tempfile.mkdtemp(prefix="user-data-key.", dir=args.run_dir)
+    workdir = None
     key = bytearray()
     try:
+        workdir = tempfile.mkdtemp(prefix="user-data-key.", dir=args.run_dir)
         key = release(args, line, workdir)
         # confos-user-data takes its own lock: a manual unlock running now
         # makes this one fail, and the next round sees the disk unlocked.
@@ -423,7 +424,8 @@ def attempt(args, line: dict, command: str) -> bool:
     finally:
         with Stop.deferred():
             key[:] = bytes(len(key))
-            shutil.rmtree(workdir, ignore_errors=True)
+            if workdir:
+                shutil.rmtree(workdir, ignore_errors=True)
     return False
 
 

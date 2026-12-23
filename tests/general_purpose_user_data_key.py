@@ -69,11 +69,23 @@ class LineTests(unittest.TestCase):
             cls.big_certificate = Path(f"{tmp}/cert").read_bytes()
         assert len(cls.big_certificate) > 2048, len(cls.big_certificate)
 
+    def assert_file_digests(self, vector):
+        pubkey = base64.b64decode(vector["pubkeyFile"])
+        digests = {
+            "pubkeyFileSHA256": hashlib.sha256(pubkey).hexdigest(),
+            "pubkeyFileSHA384": hashlib.sha384(pubkey).hexdigest(),
+            "tdxRTMR3": hashlib.sha384(bytes(48) + hashlib.sha384(pubkey).digest()).hexdigest(),
+            "snpHostData": hashlib.sha256(pubkey).hexdigest(),
+        }
+        for name, got in digests.items():
+            self.assertEqual(got, vector[name], f"{name} = {got}, want {vector[name]}")
+
     def test_vector_line(self):
         got = fetcher.launch_line(base64.b64decode(VECTORS["pubkeyFile"]).decode())
         want = {"url": URL, "key": "prod-db", "release_keys": [base64.b64decode(KEY)], "ca": None, "init": True}
         self.assertEqual(got, want, f"launch_line(vector pubkeyFile) = {got}, want {want}")
         self.assertEqual(line(VECTORS["document"]), VECTORS["line"])
+        self.assert_file_digests(VECTORS)
 
     def test_vector_line_with_ca(self):
         pubkey = base64.b64decode(WITH_CA["pubkeyFile"])
@@ -83,14 +95,7 @@ class LineTests(unittest.TestCase):
         self.assertEqual(got, want, f"launch_line(withCA pubkeyFile) = {got}, want {want}")
         self.assertEqual(line(WITH_CA["document"]), WITH_CA["line"])
         self.assertEqual(hashlib.sha256(CA).hexdigest(), WITH_CA["caCertificateSHA256"])
-        digests = {
-            "pubkeyFileSHA256": hashlib.sha256(pubkey).hexdigest(),
-            "pubkeyFileSHA384": hashlib.sha384(pubkey).hexdigest(),
-            "tdxRTMR3": hashlib.sha384(bytes(48) + hashlib.sha384(pubkey).digest()).hexdigest(),
-            "snpHostData": hashlib.sha256(pubkey).hexdigest(),
-        }
-        for name, got in digests.items():
-            self.assertEqual(got, WITH_CA[name], f"{name}(withCA pubkeyFile) = {got}, want {WITH_CA[name]}")
+        self.assert_file_digests(WITH_CA)
 
     def test_accepts(self):
         cases = {
@@ -227,6 +232,7 @@ class LineTests(unittest.TestCase):
             "no space after the marker": VECTORS["line"].replace("/v1 ", "/v1"),
             "two spaces after the marker": VECTORS["line"].replace("/v1 ", "/v1  "),
             "no space after the hash": VECTORS["line"].replace("# ", "#"),
+            "indented": "  " + VECTORS["line"],
         }
         for name, text in refused.items():
             with self.subTest(name):

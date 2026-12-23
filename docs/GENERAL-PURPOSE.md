@@ -296,10 +296,10 @@ filesystem lives on the user-data disk.
 
 **What the quote proves.** The initrd binds the exact bytes of `pubkey`, the
 workload line included, into RTMR[3] on TDX and checks them against HOSTDATA
-on SNP. A verifier that recomputes the launch binding from the SSH keys and
-the workload line it expects has checked which image the guest was told to
-run, by digest. As with any general-purpose guest, attestation covers the
-launch, not what a logged-in root does afterwards.
+on SNP. A verifier that recomputes the launch binding from the exact file it
+expects, any key-release or metrics line included, has checked which image the
+guest was told to run, by digest. As with any general-purpose guest,
+attestation covers the launch, not what a logged-in root does afterwards.
 
 The line is on a host-visible disk: never put a secret in `env`. Images are
 pulled anonymously, so private registries need credentials delivered some
