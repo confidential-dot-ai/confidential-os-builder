@@ -40,6 +40,15 @@ a warning.
   0.2.17 becomes 0.2.19.
 
 ### Changed
+- The general-purpose CPU and GPU kernels also enable the xtables `REJECT`
+  target for IPv4 and IPv6 (`IP_NF_TARGET_REJECT`, `IP6_NF_TARGET_REJECT`)
+  and the nftables `reject` expression (`NFT_REJECT`), so a ruleset can
+  refuse a connection instead of dropping it, and the xtables `statistic`
+  match (`NETFILTER_XT_MATCH_STATISTIC`). Without them kube-proxy's
+  ruleset failed to load in a Kubernetes node run as a container, and no
+  Service address worked. The base kernel is unchanged. **Alters
+  measurements** of the `general-purpose`, `general-purpose-snp` and
+  `general-purpose-gpu` images.
 - The general-purpose CPU and GPU kernels also enable the nftables socket
   expression (`NFT_SOCKET`) and tc's `clsact` and `prio` qdiscs, `matchall`
   classifier and generic action (`NET_SCH_INGRESS`, `NET_SCH_PRIO`,
