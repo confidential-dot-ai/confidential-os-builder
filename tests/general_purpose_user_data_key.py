@@ -594,6 +594,42 @@ class ReleaseTests(unittest.TestCase):
                 self.assertIn(want, got, f"release({name}) = {got!r}, want {want!r}")
 
 
+@unittest.skipUnless(shutil.which("openssl"), "needs the openssl CLI")
+class DestinationTests(unittest.TestCase):
+    """The host and port release() and quote() connect to."""
+
+    def destinations(self, url, attestation_api):
+        got = []
+
+        def post(connection, path, *_):
+            got.append((connection.host, connection.port, path))
+            return (200, b"{}") if len(got) == 1 else (500, b"")
+
+        args = argparse.Namespace(attestation_api=attestation_api, quote_timeout=1, timeout=1)
+        line = {"url": url, "key": "prod-db", "release_keys": [bytes(32)], "ca": None, "init": False}
+        with (tempfile.TemporaryDirectory() as workdir,
+              unittest.mock.patch.object(fetcher, "post", post),
+              unittest.mock.patch.object(fetcher, "wait_listening") as wait_listening):
+            with self.assertRaisesRegex(fetcher.Unavailable, "answered 500"):
+                fetcher.release(args, line, workdir)
+        self.assertEqual(wait_listening.call_args.args[:2], got[0][:2])
+        return got
+
+    def test_destinations(self):
+        cases = {
+            "name": ("keys.example.com", ("keys.example.com", None)),
+            "name and port": ("keys.example.com:8443", ("keys.example.com", 8443)),
+            "IPv6 ending in digits": ("[2001:db8::1]", ("2001:db8::1", None)),
+            "IPv6 ending in letters": ("[2001:db8::abcd]", ("2001:db8::abcd", None)),
+            "IPv6 and port": ("[2001:db8::1]:8443", ("2001:db8::1", 8443)),
+        }
+        for name, (netloc, (host, port)) in cases.items():
+            with self.subTest(name):
+                got = self.destinations(f"https://{netloc}/v1/release", f"http://{netloc}/attest")
+                want = [(host, port or 80, "/attest"), (host, port or 443, "/v1/release")]
+                self.assertEqual(got, want, f"release({netloc}) connects to {got}, want {want}")
+
+
 class UnitTests(unittest.TestCase):
     def test_unit(self):
         text = "\n".join(line for line in UNIT.read_text().splitlines() if not line.startswith("#"))

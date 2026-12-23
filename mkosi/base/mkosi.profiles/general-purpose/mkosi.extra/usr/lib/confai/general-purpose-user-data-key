@@ -55,6 +55,7 @@ MAX_CA_BYTES = 2048
 ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 RSA_BITS = 3072
 MIN_DISK_KEY_BYTES = 32
+# RSA-3072 OAEP-SHA256 wraps at most 318 bytes.
 MAX_DISK_KEY_BYTES = 256
 MAX_ANSWER_BYTES = 64 * 1024
 MAX_EVIDENCE_BYTES = 2 * 1024 * 1024
@@ -294,8 +295,9 @@ def wait_listening(host: str, port: int, seconds: float) -> None:
 def quote(args, digest: bytes):
     """attestation-api's answer for this report data, as it gave it."""
     backend = urllib.parse.urlsplit(args.attestation_api)
-    wait_listening(backend.hostname, backend.port, BACKEND_WAIT)
-    connection = http.client.HTTPConnection(backend.hostname, backend.port)
+    port = backend.port or 80
+    wait_listening(backend.hostname, port, BACKEND_WAIT)
+    connection = http.client.HTTPConnection(backend.hostname, port)
     body = json.dumps({"report_data": base64.b64encode(digest).decode()}).encode()
     status, answer = post(connection, backend.path, body, MAX_EVIDENCE_BYTES, args.quote_timeout)
     if status != 200 or len(answer) > MAX_EVIDENCE_BYTES:
@@ -328,7 +330,8 @@ def release(args, line: dict, workdir: str) -> bytearray:
     }, separators=(",", ":")).encode()
     url = urllib.parse.urlsplit(line["url"])
     # http.client rather than urllib: no proxy variables and no redirects.
-    connection = http.client.HTTPSConnection(url.hostname, url.port, context=tls_context(line["ca"]))
+    # Without a port, http.client reads one from the end of an IPv6 address.
+    connection = http.client.HTTPSConnection(url.hostname, url.port or 443, context=tls_context(line["ca"]))
     status, answer = post(connection, url.path or "/", body, MAX_ANSWER_BYTES, args.timeout)
     if len(answer) > MAX_ANSWER_BYTES:
         raise Unavailable(f"the key-release service answered more than {MAX_ANSWER_BYTES} bytes")

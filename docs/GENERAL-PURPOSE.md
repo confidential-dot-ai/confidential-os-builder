@@ -161,7 +161,9 @@ To set up and use the disk:
 2. Write the attested host keys to a `known_hosts` file for this guest and use
    it with `StrictHostKeyChecking=yes`.
 3. Once, format the disk with a new key. The key is the exact bytes on stdin,
-   32 to 4096 of them; keep the key file safe, as losing it loses the data:
+   32 to 4096 of them, or 32 to 256 for a disk that a
+   [key-release service](#unattended-unlock) unlocks. Keep the key file safe,
+   as losing it loses the data:
 
    ```bash
    (umask 077; openssl rand 64 > user-data.key)
@@ -226,6 +228,11 @@ key the line names. The guest pipes the key into `confos-user-data unlock`,
 or `init` for a blank disk when the line has `"init":true`. It retries while
 the service is down or refuses, and a manual unlock over SSH keeps working.
 It sends CPU evidence only, also on `general-purpose-gpu`.
+
+The service can release only a key of 32 to 256 bytes. A disk formatted with
+a longer key still unlocks by hand, but not unattended. To switch such a disk
+to key release, copy its data off, then run `confos-user-data init --wipe`
+with a key of at most 256 bytes and copy the data back.
 
 If the service's certificate does not chain to a public CA, put your CA
 certificate in the line as `ca`, the base64 of its DER form; the guest then

@@ -15,6 +15,7 @@ what it made. The container is not privileged; it gets the loop and
 device-mapper devices and CAP_SYS_ADMIN for mount and dm ioctls.
 """
 
+import contextlib
 import json
 from pathlib import Path
 import os
@@ -118,9 +119,14 @@ def device_major(name):
     raise unittest.SkipTest(f"the kernel has no {name} driver")
 
 
-def mapped():
+def mapped(sys_block=Path("/sys/block")):
     """The names of the host's device-mapper devices, which every container shares."""
-    return {(block / "dm/name").read_text().strip() for block in Path("/sys/block").glob("dm-*")}
+    names = set()
+    for block in sys_block.glob("dm-*"):
+        # Another run may close its device between the glob and the read.
+        with contextlib.suppress(OSError):
+            names.add((block / "dm/name").read_text().strip())
+    return names
 
 
 def strip_exec(text, command="/bin/sleep infinity"):
@@ -129,6 +135,16 @@ def strip_exec(text, command="/bin/sleep infinity"):
     service = lines.index("[Service]")
     lines.insert(service + 1, f"ExecStart={command}")
     return "\n".join(lines) + "\n"
+
+
+class MappedTests(unittest.TestCase):
+    def test_skips_a_device_that_disappears(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_block = Path(tmp)
+            (sys_block / "dm-0/dm").mkdir(parents=True)
+            (sys_block / "dm-0/dm/name").write_text("user-data\n")
+            (sys_block / "dm-1").mkdir()
+            self.assertEqual({"user-data"}, mapped(sys_block))
 
 
 class UserDataTests(unittest.TestCase):

@@ -20,9 +20,10 @@ a warning.
   signature against the line's release keys, and pipes the unwrapped key
   into `confos-user-data unlock`, or `init` when the line has
   `"init":true`. An optional `ca` in the line names the one certificate the
-  guest trusts for the service, for a service behind a private CA. Without
-  the line nothing changes. It uses python3 and the
-  `openssl` CLI already in the image; no package is added. See
+  guest trusts for the service, for a service behind a private CA. The
+  released key is 32 to 256 bytes; a disk with a longer key, up to 4096
+  bytes, still unlocks by hand only. Without the line nothing changes. It uses
+  python3 and the `openssl` CLI already in the image; no package is added. See
   [User-data key release](docs/USER-DATA-KEY-RELEASE.md).
   **Alters measurements** of the `general-purpose`, `general-purpose-snp`
   and `general-purpose-gpu` images.

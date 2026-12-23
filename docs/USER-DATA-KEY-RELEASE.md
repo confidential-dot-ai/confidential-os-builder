@@ -125,6 +125,11 @@ yields a key wrapped to a private key that exists in one guest's memory.
   `{"version":"confos-user-data-key-release/v1","wrappedKey":"<base64>","signature":"<base64>"}`:
   - `wrappedKey` is the disk key, 32 to 256 bytes, encrypted with RSA-OAEP
     (SHA-256 for the hash and for MGF1, empty label) to `publicKey`.
+    RSA-3072 with this padding fits at most 318 bytes, so the longer keys
+    that `confos-user-data` accepts by hand, up to 4096 bytes, cannot be
+    released. See [Unattended unlock](GENERAL-PURPOSE.md#unattended-unlock)
+    for a disk that has one. The guest treats a key of another size as a
+    failed attempt and retries, so you can correct it at the service.
   - `signature` is Ed25519 over
     `"confos-user-data-key-release/v1" || 0x00 || LP(key) || LP(publicKey DER) || LP(wrappedKey bytes)`.
     The guest accepts it under any of the line's `releaseKeys` and otherwise
