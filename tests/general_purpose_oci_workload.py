@@ -58,11 +58,12 @@ class RunnerTests(unittest.TestCase):
     def run_step(self, step, prepared=True, scratch=None, data_root=None):
         if step == "start" and prepared:  # as at boot: prepare runs first
             self.run_step("prepare")
+        # data_root=False: no flag, as the units run it.
+        flag = [] if data_root is False else ["--data-root", str(data_root or self.data_root)]
         return subprocess.run(
             [sys.executable, "-I", str(RUNNER), step, "--pubkey", str(self.pubkey), "--daemon-json", str(self.daemon),
              "--containerd-config", str(self.containerd), "--scratch-device", str(self.device),
-             "--scratch-mount", str(scratch or self.scratch),
-             "--data-root", str(data_root or self.data_root),
+             "--scratch-mount", str(scratch or self.scratch), *flag,
              "--mount", str(self.mount),
              "--docker", str(self.docker), "--gpu-cdi-spec", str(self.gpu), "--docker-socket", str(self.socket)],
             capture_output=True, text=True)
@@ -97,8 +98,12 @@ class RunnerTests(unittest.TestCase):
 
     def test_the_shipped_data_root_is_the_one_its_users_check(self):
         # The path is an interface: a workload that verifies where Docker
-        # keeps its data compares it with this one.
-        self.assertIn('\nDATA_ROOT = "/var/lib/docker-scratch"\n', RUNNER.read_text())
+        # keeps its data compares it with this one. No scratch device, so
+        # nothing is made or mounted at the real path.
+        self.bundle({"image": IMAGE})
+        result = self.run_step("prepare", data_root=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.daemon.read_text())["data-root"], "/var/lib/docker-scratch")
 
     def test_prepare_mounts_the_scratch_disk_and_start_needs_it_mounted(self):
         self.bundle({"image": IMAGE})
