@@ -280,13 +280,14 @@ class KeyReleaseBootTests(base.UserDataTests):
         self.line = "# confos-user-data-key/v1 " + self.document(init=True)
         self.boot()
         self.wait(lambda: self.status() == "unlocked", "the fetcher to init the disk")
+        # The disk reads as unlocked before the runtime is up.
+        self.wait(lambda: self.fetcher() == "inactive", "the fetcher to exit")
         self.assert_runtime("active")
         # The init above ran under the unit's RestrictAddressFamilies: the
         # HTTPS and loopback requests, cryptsetup and systemctl start.
         probe = json.loads(self.sh("cat /run/family-probe").stdout)
         self.assertEqual(probe, {"netlink": "Address family not supported by protocol",
                                  "localhost": ["AF_INET", "AF_INET6"]})
-        self.wait(lambda: self.fetcher() == "inactive", "the fetcher to exit")
         self.assertEqual("", self.sh("ls /run | grep user-data-key || true").stdout.strip())
         self.assertIn("argon2id", self.sh(f"cryptsetup luksDump {self.device}").stdout)
         self.sh("echo kept > /var/lib/user-data/file")
@@ -298,8 +299,8 @@ class KeyReleaseBootTests(base.UserDataTests):
         self.boot()
         self.wait(lambda: self.status() == "unlocked", "the fetcher to unlock the disk")
         self.assertEqual("kept\n", self.sh("cat /var/lib/user-data/file").stdout)
-        self.assert_runtime("active")
         self.wait(lambda: self.fetcher() == "inactive", "the fetcher to exit")
+        self.assert_runtime("active")
         self.assert_running()
 
     def test_key_unlock_beside_a_workload(self):

@@ -200,7 +200,8 @@ disk.
   `systemctl restart general-purpose-user-data-key`.
 - A stop waits for a running `confos-user-data` to finish, so a shutdown
   never interrupts `init` mid-format. If `init` fails after formatting, the
-  disk reads as `locked` but holds no filesystem, and every unlock fails. Run
+  disk may hold no filesystem, and every unlock then fails. Run
+  `confos-user-data lock` in case the disk is still `open`, then
   `confos-user-data init --wipe` by hand with the same key.
 - To keep the disk locked by hand while the fetcher still retries, stop
   `general-purpose-user-data-key` first.

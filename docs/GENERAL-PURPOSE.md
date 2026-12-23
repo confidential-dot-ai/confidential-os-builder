@@ -231,8 +231,12 @@ It sends CPU evidence only, also on `general-purpose-gpu`.
 
 The service can release only a key of 32 to 256 bytes. A disk formatted with
 a longer key still unlocks by hand, but not unattended. To switch such a disk
-to key release, copy its data off, then run `confos-user-data init --wipe`
-with a key of at most 256 bytes and copy the data back.
+to key release:
+
+1. Unlock the disk and copy its data off.
+2. Run `confos-user-data lock`; `init` refuses an unlocked disk.
+3. Run `confos-user-data init --wipe` with a key of 32 to 256 bytes.
+4. Copy the data back.
 
 If the service's certificate does not chain to a public CA, put your CA
 certificate in the line as `ca`, the base64 of its DER form; the guest then
