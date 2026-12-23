@@ -37,6 +37,24 @@ RUN apt-get update -qq \\
  && rm -rf /var/lib/apt/lists/*
 """
 FAKE_BLOCK = "/run/fake-sys-block"
+# The layout confos-user-data init pins.
+LAYOUT = "--cipher aes-xts-plain64 --key-size 512 --sector-size 4096 --offset 32768"
+# What a host can do to a header without the key: move the data offset and the
+# IV together, which shifts the plaintext, and fix the header checksums.
+SHIFT_HEADER = """
+import hashlib, json, sys
+with open(sys.argv[1], "r+b") as disk:
+    for start in (0, 16384):
+        disk.seek(start)
+        header = bytearray(disk.read(16384))
+        area = json.loads(header[4096:].rstrip(b"\\0"))
+        area["segments"]["0"].update(offset=str((16 << 20) + (1 << 20)), iv_tweak="2048")
+        header[4096:] = json.dumps(area, separators=(",", ":")).encode().ljust(12288, b"\\0")
+        header[448:512] = bytes(64)
+        header[448:480] = hashlib.sha256(header).digest()
+        disk.seek(start)
+        disk.write(header)
+"""
 RUNTIME = ("containerd.service", "docker.socket", "docker.service", "otelcol.service")
 WORKLOAD = 'ghcr.io/stefanprodan/podinfo@sha256:' + "a" * 64
 AF_ALG = 38
@@ -253,6 +271,11 @@ class UserDataTests(unittest.TestCase):
         # otelcol follows Docker through a restart, as after a crash.
         self.sh("systemctl restart docker.service")
         self.assert_runtime("active")
+        # An unlock of an unlocked disk brings a stopped runtime back.
+        self.sh("systemctl stop docker.socket containerd.service")
+        self.succeeds(self.tool("unlock"))
+        self.assert_runtime("active")
+        self.sh("rm -f /run/docker-stopped-first")
         self.assertNotEqual(0, self.tool("init", "--wipe", key=self.key).returncode)
 
         self.succeeds(self.tool("lock"))
@@ -295,10 +318,17 @@ class UserDataTests(unittest.TestCase):
             "null cipher": (f"cryptsetup luksFormat -q --type luks2 --cipher cipher_null-ecb --key-size 0 "
                             f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {self.device}",
                             "refusing a LUKS2 header"),
-            "discards": (f"cryptsetup luksFormat -q --type luks2 --cipher aes-xts-plain64 --key-size 512 "
+            "discards": (f"cryptsetup luksFormat -q --type luks2 {LAYOUT} "
                           f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {self.device} && "
                           f"cryptsetup open --allow-discards --persistent --key-file /tmp/key {self.device} t && cryptsetup close t",
                           "refusing a LUKS2 header"),
+            "shifted data": (f"cryptsetup luksFormat -q --type luks2 {LAYOUT} "
+                             f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {self.device} && "
+                             f"python3 -c '{SHIFT_HEADER}' {self.device} && "
+                             # The key still opens it.
+                             f"cryptsetup open --test-passphrase --key-file /tmp/key {self.device} && "
+                             f"cryptsetup luksDump {self.device} | grep -q 'offset: 17825792'",
+                             "refusing a LUKS2 header"),
             "aes-cbc": (f"cryptsetup luksFormat -q --type luks2 --cipher aes-cbc-essiv:sha256 --key-size 256 "
                         f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {self.device}",
                         "refusing a LUKS2 header"),

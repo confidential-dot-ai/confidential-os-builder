@@ -218,10 +218,11 @@ memory. In production, attach your own block device with
 `serial=confai-scratch` on the virtio-blk device instead of using `--scratch` (see
 [Deploying](docs/DEPLOYING.md#storage) for the QEMU arguments).
 
-Confidential OS Builder currently has no persistent-disk convention: everything in the guest is
-either measured-and-read-only or ephemeral. A workload that needs durable
+Everything else in the guest is measured and read-only or ephemeral. Only the
+general-purpose images have a persistent disk, encrypted with a tenant key but
+without integrity protection. On other images, a workload that needs durable
 state must attach its own disk and bring its own encryption and integrity
-protection — see [Deploying](docs/DEPLOYING.md#persistent-data).
+protection. See [Deploying](docs/DEPLOYING.md#persistent-data).
 
 ### `confos kernel` — (re)build the custom kernel
 

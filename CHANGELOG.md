@@ -42,7 +42,7 @@ a warning.
   `confos-user-data unlock` after every boot, with the key on stdin. The disk
   is LUKS2 aes-xts-plain64 without integrity protection. Until it is
   unlocked, containerd, Docker and otelcol stay down without failing the
-  boot. An OCI workload runs with the disk locked or absent. otelcol now
+  boot, unless an OCI workload runs: it needs no user-data disk. otelcol now
   starts and stops with Docker.
   The images now install `cryptsetup-bin`, `dmsetup` (for its udev rules)
   and `e2fsprogs`.

@@ -14,6 +14,7 @@ OCI_WORKLOAD=/run/general-purpose-oci-workload/ready
 RUNTIME=(containerd.service docker.socket docker.service)
 # LUKS2's default header and keyslot area. Zeros here mean no header.
 HEADER_BYTES=$((16 << 20))
+SECTOR_BYTES=4096
 MIN_KEY_BYTES=32
 MAX_KEY_BYTES=4096
 
@@ -23,7 +24,8 @@ Usage: confos-user-data COMMAND
 
   status          print absent, uninitialised, locked, unlocked, open or foreign
   init [--wipe]   format the blank disk with the key on stdin, then unlock it;
-                  --wipe destroys whatever the disk holds instead of refusing
+                  --wipe formats a disk that is not blank, without erasing
+                  its old plaintext
   unlock          open the disk with the key on stdin, mount it at
                   $MOUNTPOINT and start the container runtime
   lock            stop the container runtime, unmount and close the disk
@@ -95,18 +97,22 @@ read_key() {
 # The host can rewrite the disk at any time, so check a copy of the header in
 # RAM and open with that copy. A header the host wrote could otherwise use
 # cipher_null, whose keyslot opens with any key and gives the host the volume
-# key, and allow-discards would show the host which blocks are free.
+# key, allow-discards would show the host which blocks are free, and a moved
+# offset with a matching iv_tweak would shift the plaintext, so that a file the
+# host chose could be mounted as the filesystem.
 open_disk() {
     local header=$workdir/header
     cryptsetup luksHeaderBackup --batch-mode "$DEVICE" --header-backup-file "$header"
-    cryptsetup luksDump --dump-json-metadata "$header" | jq -e '
+    cryptsetup luksDump --dump-json-metadata "$header" | jq -e --argjson offset "$HEADER_BYTES" --argjson sector "$SECTOR_BYTES" '
         (.segments | length) == 1
-        and ([.segments[] | select(.type == "crypt" and .encryption == "aes-xts-plain64" and (has("integrity") | not))] | length) == 1
+        and all(.segments[]; .type == "crypt" and .encryption == "aes-xts-plain64" and (has("integrity") | not)
+            and .offset == ($offset | tostring) and .iv_tweak == "0" and .size == "dynamic"
+            and .sector_size == $sector and ((.flags // []) | length) == 0)
         and (.keyslots | length) >= 1
         and all(.keyslots[]; .type == "luks2" and .key_size == 64 and .area.encryption == "aes-xts-plain64")
         and ((.config.requirements // {}) | length) == 0
         and ((.config.flags // []) | length) == 0
-    ' >/dev/null || die "refusing a LUKS2 header that is not aes-xts-plain64 with 512-bit keys"
+    ' >/dev/null || die "refusing a LUKS2 header that init did not write"
     cryptsetup open --type luks2 --header "$header" --key-file "$key" "$DEVICE" "$NAME" ||
         die "could not open the disk: wrong key, or a header this key did not make"
     local status
@@ -117,14 +123,18 @@ open_disk() {
     fi
 }
 
+start_runtime() {
+    if [[ ! -e $OCI_WORKLOAD ]]; then
+        systemctl start "${RUNTIME[@]}"
+    fi
+}
+
 mount_disk() {
     if ! mount -t ext4 "$MAPPER" "$MOUNTPOINT"; then
         cryptsetup close "$NAME"
         die "could not mount the opened disk; it is closed again"
     fi
-    if [[ ! -e $OCI_WORKLOAD ]]; then
-        systemctl start "${RUNTIME[@]}"
-    fi
+    start_runtime
     echo "user-data unlocked at $MOUNTPOINT"
 }
 
@@ -147,7 +157,7 @@ init() {
     esac
     read_key
     cryptsetup luksFormat --batch-mode --type luks2 --cipher aes-xts-plain64 --key-size 512 \
-        --pbkdf argon2id --key-file "$key" "$DEVICE"
+        --sector-size "$SECTOR_BYTES" --offset $((HEADER_BYTES / 512)) --pbkdf argon2id --key-file "$key" "$DEVICE"
     open_disk
     mkfs.ext4 -q "$MAPPER"
     mount_disk
@@ -158,7 +168,7 @@ unlock() {
     current=$(state)
     case "$current" in
         locked) ;;
-        unlocked) echo "user-data is already unlocked"; return ;;
+        unlocked) start_runtime; echo "user-data is already unlocked"; return ;;
         uninitialised) die "the disk is blank; run init once" ;;
         absent) die "no disk with serial $SERIAL" ;;
         open) die "the disk is open but not mounted at $MOUNTPOINT; lock it first" ;;
@@ -199,7 +209,7 @@ case "$command" in
         ;;
     init | unlock | lock)
         ((EUID == 0)) || die "run as root"
-        exec 9>/run/lock/confos-user-data
+        exec 9>/run/user-data.lock
         flock -n 9 || die "another confos-user-data is running"
         find_disk
         "$command" "$@"
