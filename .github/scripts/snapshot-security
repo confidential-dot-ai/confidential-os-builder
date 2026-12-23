@@ -1,0 +1,258 @@
+#!/usr/bin/env python3
+"""List security updates between two apt snapshots that reach our images.
+
+Usage: snapshot-security [--archive URL] [--changelogs URL] [--root PACKAGE]...
+                         FROM TO MKOSI_DIR...
+
+Prints one Markdown list item per source package whose RELEASE-security
+version moved between snapshots FROM and TO and that builds a binary in the
+install closure of MKOSI_DIR's Packages=/ToolsTreePackages= and each --root (plus
+Essential and required packages, which mkosi bootstraps). Prints nothing when no such
+update exists. The closure follows Depends and Pre-Depends, taking the first
+alternative apt would, so it can miss a package an image only pulls in
+through a later alternative; pin-watch's age trigger is the backstop.
+"""
+
+import argparse
+import gzip
+import re
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+RELEASE = "resolute"
+COMPONENTS = ("main", "universe")
+ARCH = "amd64"
+CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,}\b")
+
+
+def fetch(url):
+    with urllib.request.urlopen(url, timeout=120) as response:
+        return response.read()
+
+
+def parse_packages(text):
+    """Parses a Packages index into {name: stanza} with lower-case keys."""
+    packages = {}
+    for block in text.split("\n\n"):
+        stanza, key = {}, None
+        for line in block.splitlines():
+            if line[:1] in (" ", "\t"):
+                if key:
+                    stanza[key] += "\n" + line.strip()
+                continue
+            key, _, value = line.partition(":")
+            key = key.strip().lower()
+            stanza[key] = value.strip()
+        if "package" in stanza:
+            packages[stanza["package"]] = stanza
+    return packages
+
+
+def load_pocket(archive, snapshot, suite):
+    index = {}
+    for component in COMPONENTS:
+        url = f"{archive}/{snapshot}/dists/{suite}/{component}/binary-{ARCH}/Packages.gz"
+        index.update(parse_packages(gzip.decompress(fetch(url)).decode()))
+    return index
+
+
+def _order(char):
+    if char == "~":
+        return -1
+    if char.isalpha():
+        return ord(char)
+    return ord(char) + 256 if char else 0
+
+
+def _compare_part(a, b):
+    while a or b:
+        a_text, a = re.match(r"(\D*)(.*)", a).groups()
+        b_text, b = re.match(r"(\D*)(.*)", b).groups()
+        for i in range(max(len(a_text), len(b_text))):
+            ca = a_text[i] if i < len(a_text) else ""
+            cb = b_text[i] if i < len(b_text) else ""
+            if _order(ca) != _order(cb):
+                return -1 if _order(ca) < _order(cb) else 1
+        a_num, a = re.match(r"(\d*)(.*)", a).groups()
+        b_num, b = re.match(r"(\d*)(.*)", b).groups()
+        if int(a_num or 0) != int(b_num or 0):
+            return -1 if int(a_num or 0) < int(b_num or 0) else 1
+    return 0
+
+
+def compare_versions(a, b):
+    """Compares Debian versions like dpkg --compare-versions."""
+
+    def split(version):
+        epoch, _, rest = version.rpartition(":") if ":" in version else ("0", "", version)
+        upstream, _, revision = rest.rpartition("-") if "-" in rest else (rest, "", "")
+        return int(epoch or 0), upstream, revision
+
+    a_epoch, a_upstream, a_revision = split(a)
+    b_epoch, b_upstream, b_revision = split(b)
+    if a_epoch != b_epoch:
+        return -1 if a_epoch < b_epoch else 1
+    return _compare_part(a_upstream, b_upstream) or _compare_part(a_revision, b_revision)
+
+
+def merge(*pockets):
+    """Merges pockets, keeping each package's highest version."""
+    merged = {}
+    for pocket in pockets:
+        for name, stanza in pocket.items():
+            current = merged.get(name)
+            if current is None or compare_versions(stanza["version"], current["version"]) > 0:
+                merged[name] = stanza
+    return merged
+
+
+def config_roots(directories):
+    """Reads Packages=/ToolsTreePackages= from the mkosi configs under directories."""
+    roots = set()
+    for directory in directories:
+        for conf in sorted(Path(directory).rglob("*.conf")):
+            if conf.name != "mkosi.conf" and conf.parent.name != "mkosi.conf.d":
+                continue
+            collecting = False
+            for line in conf.read_text().splitlines():
+                stripped = line.strip()
+                if re.match(r"^(Packages|ToolsTreePackages)=", line):
+                    collecting = True
+                    stripped = line.partition("=")[2].strip()
+                elif not line[:1].isspace() and not line.startswith("#"):
+                    collecting = False
+                if collecting and stripped and not stripped.startswith("#"):
+                    roots.update(p for p in re.split(r"[\s,]+", stripped) if p)
+    return roots
+
+
+def closure(index, roots):
+    """Returns the binary packages that roots and the bootstrap set pull in."""
+    providers = {}
+    for name, stanza in index.items():
+        for provided in stanza.get("provides", "").split(","):
+            provided = re.sub(r"\s*\(.*", "", provided).strip()
+            if provided:
+                providers.setdefault(provided, []).append(name)
+
+    def resolve(alternatives):
+        for alternative in alternatives.split("|"):
+            name = re.sub(r"[\s(:].*", "", alternative.strip())
+            if name in index:
+                return name
+            if name in providers:
+                return sorted(providers[name])[0]
+        return None
+
+    todo = set(roots)
+    todo.update(
+        name
+        for name, stanza in index.items()
+        if stanza.get("essential") == "yes" or stanza.get("priority") == "required"
+    )
+    seen = set()
+    while todo:
+        name = todo.pop()
+        if name in seen or name not in index:
+            continue
+        seen.add(name)
+        stanza = index[name]
+        for field in ("pre-depends", "depends"):
+            for dependency in filter(None, stanza.get(field, "").split(",")):
+                resolved = resolve(dependency)
+                if resolved:
+                    todo.add(resolved)
+    return seen
+
+
+def source_of(stanza):
+    """Returns (source name, source version) for a binary stanza."""
+    source = stanza.get("source", stanza["package"])
+    match = re.match(r"(\S+)\s*\((\S+)\)", source)
+    if match:
+        return match.group(1), match.group(2)
+    return source, stanza["version"]
+
+
+def changelog_cves(changelogs, stanza, old_version):
+    """Returns CVE ids in the changelog entries newer than old_version."""
+    source, version = source_of(stanza)
+    directory = stanza["filename"].rsplit("/", 1)[0]
+    upstream = version.split(":", 1)[-1]
+    url = f"{changelogs}/{directory}/{source}_{upstream}/changelog"
+    try:
+        text = fetch(url).decode(errors="replace")
+    except (urllib.error.URLError, OSError):
+        return None
+    cves = []
+    for line in text.splitlines():
+        header = re.match(r"^\S+ \((\S+)\) ", line)
+        if header and old_version and compare_versions(header.group(1), old_version) <= 0:
+            break
+        for cve in CVE_RE.findall(line):
+            if cve not in cves:
+                cves.append(cve)
+    return cves
+
+
+def report(archive, changelogs, old, new, directories, extra_roots=()):
+    suites = (RELEASE, f"{RELEASE}-updates", f"{RELEASE}-security")
+    old_pockets = [load_pocket(archive, old, suite) for suite in suites]
+    new_pockets = [load_pocket(archive, new, suite) for suite in suites]
+    old_index, new_index = merge(*old_pockets), merge(*new_pockets)
+    roots = config_roots(directories) | set(extra_roots)
+    installed = closure(old_index, roots) | closure(new_index, roots)
+
+    old_security, new_security = old_pockets[2], new_pockets[2]
+    by_source = {}
+    for name in sorted(installed):
+        stanza = new_security.get(name)
+        if stanza is None:
+            continue
+        previous = old_security.get(name)
+        if previous and previous["version"] == stanza["version"]:
+            continue
+        before = old_index.get(name)
+        if before and compare_versions(stanza["version"], before["version"]) <= 0:
+            continue
+        source, _ = source_of(stanza)
+        entry = by_source.setdefault(
+            source,
+            {"stanza": stanza, "old": before["version"] if before else None, "binaries": []},
+        )
+        entry["binaries"].append(name)
+
+    lines = []
+    for source, entry in sorted(by_source.items()):
+        stanza = entry["stanza"]
+        binaries = ", ".join(f"`{b}`" for b in entry["binaries"] if b != source)
+        old_version = entry["old"] or "new"
+        cves = changelog_cves(changelogs, stanza, entry["old"])
+        if cves is None:
+            detail = "changelog unavailable"
+        else:
+            detail = ", ".join(cves) or "no CVE listed"
+        label = f"`{source}`" + (f" ({binaries})" if binaries else "")
+        lines.append(f"- {label}: `{old_version}` -> `{stanza['version']}` ({detail})")
+    return lines
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--archive", default="https://snapshot.ubuntu.com/ubuntu")
+    parser.add_argument("--changelogs", default="https://changelogs.ubuntu.com/changelogs")
+    parser.add_argument("--root", action="append", default=[], metavar="PACKAGE")
+    parser.add_argument("old", metavar="FROM")
+    parser.add_argument("new", metavar="TO")
+    parser.add_argument("directories", metavar="MKOSI_DIR", nargs="+")
+    args = parser.parse_args(argv)
+    for line in report(
+        args.archive, args.changelogs, args.old, args.new, args.directories, args.root
+    ):
+        print(line)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

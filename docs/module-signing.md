@@ -74,9 +74,9 @@ those three.
 requires `docker.service`, which requires the latch. Two helpers do run
 earlier and start nothing: `general-purpose-ssh-host-keys.service` makes the
 host keys the attest port vouches for, and
-`general-purpose-oci-workload-prepare.service` only sets the Docker and
-containerd roots when the launch bundle names a workload. `otelcol.service`
-is bound to and follows `docker.service`.
+`general-purpose-oci-workload-prepare.service` only sets Docker's data root
+and containerd's root when the launch bundle names a workload.
+`otelcol.service` is bound to and follows `docker.service`.
 
 ## Certificate and key
 

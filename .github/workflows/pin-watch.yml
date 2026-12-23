@@ -12,7 +12,7 @@ name: pin watch
 
 on:
   schedule:
-    - cron: "17 6 * * 1" # weekly; both steps are no-ops when nothing drifted
+    - cron: "17 6 * * *" # daily; both steps are no-ops when nothing drifted
   workflow_dispatch: {}
 
 permissions:
@@ -132,13 +132,16 @@ jobs:
           }
           SH
 
-      - name: Snapshot — age nag
+      - name: Snapshot — security updates or age
         # The apt snapshot timestamp is the deliberate act that picks up
-        # security updates (docs/REPRODUCIBILITY.md) — nag with a ready PR
-        # once the base pin is >35 days old. Only sources carrying the base
-        # pin's exact timestamp move (kernel-builder is deliberately skewed
-        # behind it — see the CHANGELOG on per-lineage kernel toolchains —
-        # and a blanket rewrite would silently collapse that skew).
+        # security updates (docs/REPRODUCIBILITY.md). Open a ready PR when
+        # resolute-security moved a package our images or host deps install
+        # (.github/scripts/snapshot-security), or once the base pin is >35
+        # days old, which catches what that closure misses. Only sources
+        # carrying the base pin's exact timestamp move (kernel-builder is
+        # deliberately skewed behind it — see the CHANGELOG on per-lineage
+        # kernel toolchains — and a blanket rewrite would silently collapse
+        # that skew).
         env:
           GH_TOKEN: ${{ steps.pin-watch-app-token.outputs.token || github.token }}
         run: |
@@ -146,9 +149,39 @@ jobs:
           source /tmp/open_pr
           base=mkosi/base/mkosi.sandbox/etc/apt/mirrors/ubuntu.list
           cur=$(sed -n 's#^https://snapshot\.ubuntu\.com/ubuntu/\([0-9TZ]*\)[[:space:]].*#\1#p' "$base")
-          age=$(( ( $(date -u +%s) - $(date -u -d "${cur%%T*}" +%s) ) / 86400 ))
-          [ "$age" -gt 35 ] || exit 0
           new=$(date -u -d '1 day ago' +%Y%m%dT000000Z)
+          [ "$cur" != "$new" ] || exit 0
+          # A hand-made bump PR already moves the pin; don't open a second.
+          pending=$(gh pr list --state open --limit 100 --json number,files \
+            --jq '[.[] | select(any(.files[]; .path | test("^mkosi/[^/]+/mkosi\\.sandbox/etc/apt/mirrors/ubuntu\\.list$"))) | .number] | first // empty')
+          if [ -n "$pending" ]; then
+            echo "pin-watch: PR #$pending already moves an apt pin"
+            exit 0
+          fi
+          age=$(( ( $(date -u +%s) - $(date -u -d "${cur%%T*}" +%s) ) / 86400 ))
+          mapfile -t host < <(
+            {
+              git grep -h -A3 'uses: ./.github/actions/host-deps' -- .github/workflows |
+                sed -n 's/^[[:space:]]*packages:[[:space:]]*//p'
+              sed -n 's#^"$DIR/host-deps" ##p' bin/setup
+            } | tr -s ' ' '\n' | sed '/^$/d' | sort -u
+          )
+          (( ${#host[@]} > 0 ))
+          report=$(.github/scripts/snapshot-security "${host[@]/#/--root=}" \
+            "$cur" "$new" mkosi/base mkosi/initrd)
+          if [ -n "$report" ]; then
+            mapfile -t fixed < <(sed -n 's/^- `\([^`]*\)`.*/\1/p' <<<"$report")
+            summary=$(printf '%s, ' "${fixed[@]:0:4}")
+            summary=${summary%, }
+            (( ${#fixed[@]} <= 4 )) || summary+=" and $(( ${#fixed[@]} - 4 )) more"
+            title="mkosi: bump the apt snapshot pin to ${new} — security updates for ${summary}"
+            details=$(printf 'Security updates in resolute-security that reach image or host-deps packages:\n\n%s' "$report")
+          elif [ "$age" -gt 35 ]; then
+            title="mkosi: bump the apt snapshot pin to ${new} — ${age} days of updates"
+            details="No resolute-security update reaches the tracked package closure; the pin is ${age} days old."
+          else
+            exit 0
+          fi
           # Both entries of each list (our mirror, snapshot) move together;
           # merging the bump runs the apt-mirror workflow, which copies the
           # new snapshot's indices and refreshes its packages.
@@ -157,10 +190,13 @@ jobs:
             'mkosi/*/mkosi.sandbox/etc/apt/mirrors/ubuntu.list')
           (( ${#moved[@]} > 0 ))
           moved_summary=$(printf '%s ' "${moved[@]}")
+          body=$(printf '%s\n\n%s\n' \
+            "Automated pin-watch bump ${cur} -> ${new} in: ${moved_summary% } (the host-deps closure follows the base pin; sources deliberately skewed behind base keep their own timestamps). Rolls measurements — package versions move to the new snapshot; if the kernel-config drift gate trips, regenerate the snapshot lockfile here. Merge deliberately, ideally batched with other pending rolls." \
+            "$details")
           open_pr "pin-watch/snapshot-${new}" \
             "pin-watch/snapshot" \
-            "mkosi: bump the apt snapshot pin to ${new} — ${age} days of security updates" \
-            "Automated pin-watch bump ${cur} -> ${new} in: ${moved_summary% } (the host-deps closure follows the base pin; sources deliberately skewed behind base keep their own timestamps). Rolls measurements — package versions move to the new snapshot; if the kernel-config drift gate trips, regenerate the snapshot lockfile here. Merge deliberately, ideally batched with other pending rolls." \
+            "$title" \
+            "$body" \
             "${moved[@]}"
       - name: Kernel — patch drift or EOL
         # Patch drift on the pinned branch -> bump PR with the digest taken

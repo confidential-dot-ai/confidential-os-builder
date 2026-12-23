@@ -10,7 +10,7 @@ MAPPER=/dev/mapper/$NAME
 MOUNTPOINT=/var/lib/user-data
 # A launch-bound OCI workload keeps Docker on scratch; see
 # /usr/lib/confai/general-purpose-oci-workload.
-OCI_WORKLOAD=/run/general-purpose-oci-workload
+OCI_WORKLOAD=/run/general-purpose-oci-workload/ready
 RUNTIME=(containerd.service docker.socket docker.service)
 # LUKS2's default header and keyslot area. Zeros here mean no header.
 HEADER_BYTES=$((16 << 20))
