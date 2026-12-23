@@ -28,7 +28,8 @@ a warning.
   the guest's physical interfaces when that is smaller, before Docker starts.
   On a NIC capped at 1400, bridged containers sent packets the NIC could not
   carry, so TLS from them reset. Guests whose NIC allows 1420 or more are
-  unchanged. **Alters measurements** of the `general-purpose` and
+  unchanged. Networks kept on the user-data disk from an earlier image keep
+  their MTU until recreated. **Alters measurements** of the `general-purpose` and
   `general-purpose-gpu` images.
 - `tdx-measure extract-platform` fails on a CCEL boot variable whose name
   is not `BootOrder` or `Boot####` (upper-case hex), instead of using that

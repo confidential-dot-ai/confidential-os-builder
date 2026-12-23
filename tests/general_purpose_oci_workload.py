@@ -235,7 +235,8 @@ class UnitTests(unittest.TestCase):
         # drop a job at boot, which can take docker and the workload with it.
         with tempfile.TemporaryDirectory() as tmp:
             units = Path(tmp)
-            for name in ("general-purpose-oci-workload-prepare.service", "general-purpose-oci-workload.service"):
+            for name in ("general-purpose-oci-workload-prepare.service", "general-purpose-oci-workload.service",
+                         "general-purpose-docker-mtu.service"):
                 text = (UNITS / name).read_text()
                 (units / name).write_text("\n".join(
                     "ExecStart=/bin/true" if line.startswith("ExecStart=") else line for line in text.splitlines()) + "\n")
@@ -253,7 +254,8 @@ class UnitTests(unittest.TestCase):
             for target, unit in (("multi-user.target", "docker.service"), ("multi-user.target", "containerd.service"),
                                  ("sockets.target", "docker.socket"),
                                  ("multi-user.target", "general-purpose-oci-workload-prepare.service"),
-                                 ("multi-user.target", "general-purpose-oci-workload.service")):
+                                 ("multi-user.target", "general-purpose-oci-workload.service"),
+                                 ("multi-user.target", "general-purpose-docker-mtu.service")):
                 wants = units / f"{target}.wants"
                 wants.mkdir(exist_ok=True)
                 (wants / unit).symlink_to(units / unit)

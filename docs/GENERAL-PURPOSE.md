@@ -132,6 +132,10 @@ replacement. Docker's bridge MTU ships as 1420, for the tested KubeVirt
 network. At each boot `general-purpose-docker-mtu.service` lowers it, before
 Docker starts, to the smallest MTU of the guest's physical interfaces when
 that is smaller (1400 on a NIC capped there). It never raises it.
+Docker applies it to the default bridge and to networks created afterwards; it
+stores each network's MTU when it creates it. A user-defined or Compose network
+kept on the user-data disk from an earlier image keeps its old MTU: recreate it
+(for example `docker compose down` then `up`) to pick up the new value.
 
 ## OCI workloads
 
