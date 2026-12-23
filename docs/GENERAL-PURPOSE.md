@@ -128,8 +128,14 @@ SSH listens on guest port 22; the operator supplies a Service or public port
 forward. There is no host-root handover or serial-root autologin. Host keys
 regenerate with the ephemeral `/etc` overlay at every boot; fetch them with a
 quote from the attest port and verify them again after a restart or a
-replacement. Docker's bridge MTU defaults to 1420 for the tested KubeVirt
-network; lower it if the actual underlay requires that.
+replacement. Docker's bridge MTU ships as 1420, for the tested KubeVirt
+network. At each boot `general-purpose-docker-mtu.service` lowers it, before
+Docker starts, to the smallest MTU of the guest's physical interfaces when
+that is smaller (1400 on a NIC capped there). It never raises it.
+Docker applies it to the default bridge and to networks created afterwards; it
+stores each network's MTU when it creates it. A user-defined or Compose network
+kept on the user-data disk from an earlier image keeps its old MTU: recreate it
+(for example `docker compose down` then `up`) to pick up the new value.
 
 ## OCI workloads
 

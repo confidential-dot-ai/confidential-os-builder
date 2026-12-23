@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Lower Docker's MTU to fit the guest's network, before docker.service starts.
+
+daemon.json ships with an MTU (1420) chosen for the tested KubeVirt network.
+On an underlay with a smaller MTU, such as a NIC capped at 1400, bridged
+containers send packets the NIC cannot carry and TLS from them stalls or
+resets. This takes the smallest MTU of the guest's physical interfaces (those
+with a device in sysfs: no loopback, bridges, veths or tunnels) and, when it
+is below the shipped value, writes it to both of daemon.json's MTU settings.
+It never raises the MTU, so a guest whose NIC allows more keeps the shipped
+value. Without a physical interface, or with an unreadable file, it changes
+nothing: Docker then starts with the shipped value, as before.
+
+/etc is the ephemeral overlay, so each boot starts from the shipped file.
+"""
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+
+
+def physical_mtus(sys_class_net):
+    mtus = []
+    for name in sorted(os.listdir(sys_class_net)):
+        path = os.path.join(sys_class_net, name)
+        if not os.path.exists(os.path.join(path, "device")):
+            continue
+        try:
+            with open(os.path.join(path, "mtu"), encoding="utf-8") as f:
+                mtus.append(int(f.read().strip()))
+        except (OSError, ValueError):
+            continue
+    return mtus
+
+
+def replace_file(path, text):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix="." + os.path.basename(path) + ".")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def fit(daemon_json, sys_class_net):
+    """Return the MTU Docker will use, writing daemon.json only when it must go down."""
+    with open(daemon_json, encoding="utf-8") as f:
+        config = json.load(f)
+    shipped = int(config["mtu"])
+    mtus = [m for m in physical_mtus(sys_class_net) if m >= 1280]  # IPv6 minimum: ignore nonsense
+    if not mtus or min(mtus) >= shipped:
+        return shipped
+    wanted = min(mtus)
+    config["mtu"] = wanted
+    config.setdefault("default-network-opts", {}).setdefault("bridge", {})["com.docker.network.driver.mtu"] = str(wanted)
+    replace_file(daemon_json, json.dumps(config, indent=2) + "\n")
+    return wanted
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--daemon-json", default="/etc/docker/daemon.json")
+    parser.add_argument("--sys-class-net", default="/sys/class/net")
+    args = parser.parse_args(argv)
+    try:
+        mtu = fit(args.daemon_json, args.sys_class_net)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"general-purpose-docker-mtu: left daemon.json unchanged: {error}", file=sys.stderr)
+        return 0
+    print(f"general-purpose-docker-mtu: Docker MTU {mtu}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
