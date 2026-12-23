@@ -178,12 +178,14 @@ store in a volume, as a Kubernetes node run in a container does. Without a
 scratch disk containerd's root is on the RAM tmpfs `/run`: images
 and containers' filesystems then share its 20% of the guest's memory, and
 because `/run` is mounted `nosuid,nodev`, setuid programs in a container gain
-nothing. Docker's data root then stays on the `/var` overlay, itself in
+nothing. Docker's data root is then still moved to `/var/lib/docker-scratch`,
+but that path is a directory of the `/var` overlay, itself in
 memory, where a nested runtime's overlays cannot be mounted. A guest that
 runs large images, ones that rely on setuid programs, or a container runtime
 inside a container needs the scratch disk.
 
-Both daemons require that step. When it fails (the mount, or a containerd
+Both daemons require that step. When it fails (the mount, the bind of the
+data root, which leaves both configurations untouched, or a containerd
 configuration without exactly one top-level `root`), neither starts for that
 boot, the workload does not run, and the failure to read is
 `general-purpose-oci-workload-prepare.service`'s; the same holds for a
@@ -240,3 +242,12 @@ also boot a candidate with `"docker": true` and an image that runs as another
 user than root, and check from that container that the socket is mounted,
 that `docker version` answers, and that a container it starts runs. CI checks
 only the `docker run` arguments.
+
+For a release that changes where an OCI workload's stores are kept, also boot
+a candidate with a workload line and a scratch disk and check on the guest
+that `findmnt --target /var/lib/docker-scratch` names the scratch device and
+that `stat -c %d` differs between `/var/lib` and that directory, so the start
+step would refuse an unbound one. Then run a container whose volume holds a
+nested runtime's store, such as a Kubernetes node in a container, and see it
+start a pod. Boot once without a scratch disk and see Docker start with its
+data root on `/var`. CI runs the script against a stand-in for `mount`.
