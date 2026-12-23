@@ -38,8 +38,10 @@ class RunnerTests(unittest.TestCase):
         self.containerd.write_text(CONTAINERD_CONFIG)
         self.device = self.dir / "scratch-device"  # absent: a guest without a scratch disk
         self.scratch = self.dir / "run/general-purpose-oci-workload/scratch"
+        self.data_root = self.dir / "var/lib/docker-scratch"
         self.mount = self.dir / "mount"
-        self.mount.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {self.dir}/mounts\n[ ! -e {self.dir}/mount-fails ]\n')
+        self.mount.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {self.dir}/mounts\n[ ! -e {self.dir}/mount-fails ] || exit 1\n'
+                              f'[ "$1" != --bind ] || [ ! -e {self.dir}/bind-fails ]\n')
         self.mount.chmod(0o755)
         self.calls = self.dir / "calls"
         self.docker = self.dir / "docker"
@@ -53,13 +55,16 @@ class RunnerTests(unittest.TestCase):
         lines = list(keys) + ["# confos-oci-workload/v1 " + (w if isinstance(w, str) else json.dumps(w)) for w in workloads]
         self.pubkey.write_text("".join(line + "\n" for line in lines))
 
-    def run_step(self, step, prepared=True):
+    def run_step(self, step, prepared=True, scratch=None, data_root=None):
         if step == "start" and prepared:  # as at boot: prepare runs first
             self.run_step("prepare")
+        # data_root=False: no flag, as the units run it.
+        flag = [] if data_root is False else ["--data-root", str(data_root or self.data_root)]
         return subprocess.run(
             [sys.executable, "-I", str(RUNNER), step, "--pubkey", str(self.pubkey), "--daemon-json", str(self.daemon),
              "--containerd-config", str(self.containerd), "--scratch-device", str(self.device),
-             "--scratch-mount", str(self.scratch), "--mount", str(self.mount),
+             "--scratch-mount", str(scratch or self.scratch), *flag,
+             "--mount", str(self.mount),
              "--docker", str(self.docker), "--gpu-cdi-spec", str(self.gpu), "--docker-socket", str(self.socket)],
             capture_output=True, text=True)
 
@@ -82,23 +87,60 @@ class RunnerTests(unittest.TestCase):
         for _ in range(2):  # a second run changes nothing more
             result = self.run_step("prepare")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(self.daemon.read_text()), {"data-root": "/var/lib/docker-scratch", "mtu": 1420})
+            self.assertEqual(json.loads(self.daemon.read_text()), {"data-root": str(self.data_root), "mtu": 1420})
             self.assertEqual(self.containerd.read_text(),
                              CONTAINERD_CONFIG.replace("/var/lib/user-data/containerd", f"{self.scratch}/containerd"))
         self.assertEqual(self.docker_calls(), [])
-        self.assertFalse((self.dir / "mounts").exists())  # no scratch disk: /run itself
+        # No scratch disk: /run itself, and Docker's data root stays on /var.
+        self.assertFalse((self.dir / "mounts").exists())
+        self.assertFalse(self.data_root.exists())
         self.assertEqual(self.scratch.stat().st_mode & 0o777, 0o700)
+
+    def test_the_shipped_data_root_is_the_one_its_users_check(self):
+        # The path is an interface: a workload that verifies where Docker
+        # keeps its data compares it with this one. No scratch device, so
+        # nothing is made or mounted at the real path.
+        self.bundle({"image": IMAGE})
+        result = self.run_step("prepare", data_root=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(self.daemon.read_text())["data-root"], "/var/lib/docker-scratch")
 
     def test_prepare_mounts_the_scratch_disk_and_start_needs_it_mounted(self):
         self.bundle({"image": IMAGE})
         self.device.touch()
         self.assertEqual(self.run_step("prepare").returncode, 0)
-        self.assertEqual((self.dir / "mounts").read_text(), f"{self.device} {self.scratch}\n")
+        # The disk, then a directory of it at Docker's data root: a volume on
+        # the /var overlay cannot hold a nested runtime's overlays.
+        self.assertEqual((self.dir / "mounts").read_text(),
+                         f"{self.device} {self.scratch}\n--bind {self.scratch}/docker {self.data_root}\n")
+        self.assertTrue((self.scratch / "docker").is_dir())
+        self.assertTrue(self.data_root.is_dir())
         # The stand-in mounted nothing, as when the mount is gone at start.
         result = self.run_step("start", prepared=False)
         self.assertEqual(result.returncode, 1)
         self.assertIn("is not mounted", result.stderr)
         self.assertEqual(self.docker_calls(), [])
+
+    def test_start_needs_the_data_root_on_the_scratch_filesystem(self):
+        self.bundle({"image": IMAGE})
+        self.device.touch()
+        # /dev stands in for the mounted scratch filesystem: a mount point
+        # whose filesystem is not the temporary directory's.
+        mounted = Path("/dev")
+        self.assertTrue(os.path.ismount(mounted))
+        self.assertNotEqual(mounted.stat().st_dev, self.dir.stat().st_dev)
+        self.containerd.write_text(CONTAINERD_CONFIG.replace("/var/lib/user-data/containerd", f"{mounted}/containerd"))
+        for data_root, on_scratch in ((self.dir / "unbound", False), (self.dir / "absent/root", False), (mounted, True)):
+            with self.subTest(data_root=str(data_root)):
+                if data_root.name == "unbound":
+                    data_root.mkdir()
+                self.daemon.write_text(json.dumps({"data-root": str(data_root)}))
+                result = self.run_step("start", prepared=False, scratch=mounted, data_root=data_root)
+                self.assertEqual(result.returncode, 0 if on_scratch else 1, result.stderr)
+                if not on_scratch:
+                    self.assertIn("Docker's data root is not on encrypted scratch itself", result.stderr)
+                    self.assertEqual(self.docker_calls(), [])
+        self.assertEqual(self.docker_calls()[0], f"pull {IMAGE}")
 
     def test_a_failed_mount_leaves_both_stores(self):
         self.bundle({"image": IMAGE})
@@ -107,6 +149,16 @@ class RunnerTests(unittest.TestCase):
         result = self.run_step("prepare")
         self.assertEqual(result.returncode, 1)
         self.assertIn("cannot mount", result.stderr)
+        self.assertEqual(self.containerd.read_text(), CONTAINERD_CONFIG)
+        self.assertIn("/var/lib/user-data/docker", self.daemon.read_text())
+
+    def test_a_failed_bind_leaves_both_stores(self):
+        self.bundle({"image": IMAGE})
+        self.device.touch()
+        (self.dir / "bind-fails").touch()
+        result = self.run_step("prepare")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("cannot bind", result.stderr)
         self.assertEqual(self.containerd.read_text(), CONTAINERD_CONFIG)
         self.assertIn("/var/lib/user-data/docker", self.daemon.read_text())
 
