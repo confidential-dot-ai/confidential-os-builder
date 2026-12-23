@@ -198,8 +198,9 @@ Limits:
 
 - No integrity. XTS without dm-integrity lets the host corrupt sectors, which
   then read as garbage, or roll back the disk, or single sectors, to older
-  ciphertext, without the guest noticing. The host also sees which sectors
-  are written and when.
+  ciphertext, without the guest noticing. Encryption does not authenticate
+  what you read back, including images and programs you run from the disk. The
+  host also sees which sectors are written and when.
 - A rebooted guest waits for the tenant, unless its `pubkey` file names a
   key-release service; see [Unattended unlock](#unattended-unlock).
 - Guest root sees the unlocked data, as with any runtime state (see
@@ -244,23 +245,51 @@ line to the `pubkey` file of the `opkeydata` disk, after any SSH key lines:
 # confos-oci-workload/v1 {"image":"ghcr.io/org/app@sha256:<64 hex>","command":["serve"],"env":{"PORT":"8080"}}
 ```
 
+A workload that manages containers adds the field inside the same object:
+
+```text
+# confos-oci-workload/v1 {"image":"ghcr.io/org/builder@sha256:<64 hex>","docker":true}
+```
+
 `image` is required and names the image by registry, repository and digest;
 a tag alone is refused. `command` (arguments after the image) and `env` are
 optional. sshd reads the line as a comment, and the file may hold no SSH key
 at all, in which case nobody can log in.
 
-Early in boot, `general-purpose-oci-workload-prepare` moves Docker's data
-root to `/var/lib/docker-scratch` and containerd's to
-`/var/lib/containerd-scratch`, both on the encrypted scratch disk (a 2 GiB
-RAM tmpfs without one) rather than the overlay `/var`, where containerd's
-snapshotter cannot work. The runtime then starts without the user-data disk,
-which may be absent or locked. `general-purpose-oci-workload` then
+`"docker": true` mounts the guest's Docker socket into the container and adds
+the socket's group to it, so an image that runs as another user than root can
+use it too. It is for a workload that builds images or starts other containers. Access to the socket
+is guest-root-equivalent: through it the container can start another with any
+device, such as the TEE's quote device, or any mount. Leave it out for a workload that
+only serves. The field is part of the bound line, so a verifier that checks
+the line knows whether the workload was given it.
+
+Early in boot, `general-purpose-oci-workload-prepare` moves Docker's data root to
+`/var/lib/docker-scratch` (encrypted scratch, or the RAM tmpfs without a
+scratch disk) and containerd's root, where Docker keeps images and
+containers' filesystems, to `/run/general-purpose-oci-workload/scratch/containerd`
+before either starts. With a scratch disk that path is the encrypted scratch
+filesystem itself, mounted there, because `/var` is an overlay and cannot
+hold containers' own overlays; without one it is the RAM tmpfs `/run`: images
+and containers' filesystems then share its 20% of the guest's memory, and
+because `/run` is mounted `nosuid,nodev`, setuid programs in a container gain
+nothing. A guest that runs large images, or ones that rely on setuid
+programs, needs the scratch disk. The runtime then starts without the
+user-data disk, which may be absent or locked.
+
+Both daemons require that step, also after an unlock. When it fails (the mount, or a containerd
+configuration without exactly one top-level `root`), neither starts for that
+boot, the workload does not run, and the failure to read is
+`general-purpose-oci-workload-prepare.service`'s; the same holds for a
+workload line the guest refuses. `general-purpose-oci-workload` checks again
+that both stores are so, in case either changed after that step, then
 pulls the image by digest and runs it as the container `confos-workload`
 with `--network host --restart unless-stopped`, adding
-`--device nvidia.com/gpu=all` on a GPU guest. A failed pull is retried every
-10 s. Each boot starts from empty Docker state and pulls again, so Docker
-checks the digest on every boot and no image layer lives on the user-data
-disk.
+`--device nvidia.com/gpu=all` on a GPU guest and the Docker socket with its
+group when the line asks for it. A failed pull is retried every
+10 s. Each boot starts from empty Docker and containerd state and pulls again, so
+Docker checks the digest on every boot and no image layer or container
+filesystem lives on the user-data disk.
 
 **What the quote proves.** The initrd binds the exact bytes of `pubkey`, the
 workload line included, into RTMR[3] on TDX and checks them against HOSTDATA
@@ -301,3 +330,9 @@ package install and small Git/PyPI downloads. Reprovision with the retained
 data disk, unlock it and repeat; check that a wrong key fails and leaves it
 `locked`. CI tests configuration and mocked GPU counts; it does not
 replace 2-GPU and 8-GPU hardware acceptance runs.
+
+For a release that carries the `docker` field of [OCI workloads](#oci-workloads),
+also boot a candidate with `"docker": true` and an image that runs as another
+user than root, and check from that container that the socket is mounted,
+that `docker version` answers, and that a container it starts runs. CI checks
+only the `docker run` arguments.

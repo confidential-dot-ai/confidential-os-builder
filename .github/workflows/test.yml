@@ -67,6 +67,7 @@ jobs:
                   python3 tests/gpu_module_cache.py
                   python3 tests/host_deps.py
                   python3 tests/verify_apt_cache.py
+                  python3 tests/snapshot_security.py
             - name: Boot systemd with the GPU modules latch
               run: python3 tests/gpu_modules_latch_boot.py
             - name: Boot systemd with an encrypted user-data disk
@@ -86,8 +87,8 @@ jobs:
 
     immutable-root:
         name: Immutable root regression tests
-        # host-deps pins apt to this runner's codename in the snapshot; keep it noble.
-        runs-on: ubuntu-24.04
+        # host-deps pins apt to this runner's codename in the snapshot; keep it resolute.
+        runs-on: ubuntu-26.04
         timeout-minutes: 15
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -100,8 +101,8 @@ jobs:
 
     trusted-aml:
         name: Test kernel AML enforcement
-        # host-deps pins apt to this runner's codename in the snapshot; keep it noble.
-        runs-on: ubuntu-24.04
+        # host-deps pins apt to this runner's codename in the snapshot; keep it resolute.
+        runs-on: ubuntu-26.04
         # Cold tools-tree builds took up to 40 min on a healthy mirror.
         timeout-minutes: 90
         permissions:
@@ -223,7 +224,7 @@ jobs:
                 runs-on:
                     - macos-latest # mac-arm
                     - ubuntu-latest # linux-x86
-                    - ubuntu-24.04-arm # linux-arm
+                    - ubuntu-26.04-arm # linux-arm
 
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -26,11 +26,24 @@ a warning.
   [User-data key release](docs/USER-DATA-KEY-RELEASE.md).
   **Alters measurements** of the `general-purpose`, `general-purpose-snp`
   and `general-purpose-gpu` images.
+- A launch-bound OCI workload may ask for the guest's Docker socket:
+  `"docker": true` in the `# confos-oci-workload/v1` line mounts
+  `/var/run/docker.sock` into `confos-workload` and adds the socket's group
+  to it, for a workload that builds images or starts other containers.
+  Access to the socket is guest-root-equivalent. The field is inside the
+  bytes bound into RTMR[3]/HOSTDATA, so a verifier that checks the exact
+  line it expects accepts or refuses a launch by it. Lines without the
+  field run as before. **Alters measurements** of the `general-purpose` and
+  `general-purpose-gpu` images.
 
 ### Fixed
 - `tdx-measure extract-platform` fails on a CCEL boot variable whose name
   is not `BootOrder` or `Boot####` (upper-case hex), instead of using that
   name as a file name under `boot-vars/`.
+- Update the Rust dependencies in all three lockfiles to their latest
+  semver-compatible versions. `serde_json` 1.0.157 fixes RUSTSEC-2026-0649,
+  RUSTSEC-2026-0650 and RUSTSEC-2026-0659, and the yanked `pin-project-lite`
+  0.2.17 becomes 0.2.19.
 
 ### Changed
 - The general-purpose images encrypt the persistent user-data disk with a key
@@ -43,16 +56,42 @@ a warning.
   `confos-user-data unlock` after every boot, with the key on stdin. The disk
   is LUKS2 aes-xts-plain64 without integrity protection. Until it is
   unlocked, containerd, Docker and otelcol stay down without failing the
-  boot. An OCI workload also moves containerd's root to scratch, so it runs
-  with the disk locked or absent. otelcol now starts and stops with Docker,
-  and a lock that stops it while its container is still starting leaves no
-  failed unit. An unlock resets Docker's start limit, so locking and
-  unlocking again within a minute no longer fails Docker.
+  boot. An OCI workload runs with the disk locked or absent. otelcol now
+  starts and stops with Docker, and a lock that stops it while its container
+  is still starting leaves no failed unit. An unlock resets Docker's start
+  limit, so locking and unlocking again within a minute no longer fails Docker.
   The images now install `cryptsetup-bin`, `dmsetup` (for its udev rules)
   and `e2fsprogs`.
   See [Persistent user-data](docs/GENERAL-PURPOSE.md#persistent-user-data).
   **Alters measurements** of the `general-purpose`, `general-purpose-snp`
   and `general-purpose-gpu` images.
+- The general-purpose CPU and GPU kernels also enable the nftables socket
+  expression (`NFT_SOCKET`) and tc's `clsact` and `prio` qdiscs, `matchall`
+  classifier and generic action (`NET_SCH_INGRESS`, `NET_SCH_PRIO`,
+  `NET_CLS_MATCHALL`, `NET_ACT_GACT`), so a workload can match rules on a
+  packet's socket and attach tc filters to its links. The base kernel is
+  unchanged. **Alters measurements** of the `general-purpose`,
+  `general-purpose-snp` and `general-purpose-gpu` images.
+- The general-purpose CPU and GPU kernels enable the nftables `fib` expression
+  (`NFT_FIB_INET`, `NFT_FIB_IPV4`, `NFT_FIB_IPV6`), dummy network links
+  (`DUMMY`) and fs-verity (`FS_VERITY`, without built-in signatures), so a
+  workload can install rulesets that match on the route lookup and create
+  dummy links, and fs-verity works on an ext4 filesystem made with the
+  `verity` feature. The base kernel is unchanged. **Alters measurements** of
+  the `general-purpose`, `general-purpose-snp` and `general-purpose-gpu`
+  images.
+- Base and initrd apt snapshots advance from `20261206T000000Z` to
+  `20261215T000000Z`, picking up `dbus` 1.16.2-2ubuntu4.1 (CVE-2026-143951),
+  `glibc` 2.43-2ubuntu2.8 (CVE-2026-136270), `shadow` 1:4.17.4-2ubuntu3.1
+  (CVE-2023-29383), `expat` 2.7.4-1ubuntu0.5 (CVE-2026-139881),
+  `rust-coreutils` 0.10.0-1ubuntu2~26.04.2 (CVE-2026-35370), `binutils`
+  2.46-3ubuntu2.2 (CVE-2026-140038) and `libarchive` 3.8.5-1ubuntu2.4
+  (CVE-2026-17591). Host build deps follow the base pin. **Alters
+  measurements** of every image.
+- The initrd computes the binding of the `pubkey` bundle from the copy it
+  stages for the guest (`/run/confai/operator-pubkey`). The digest is over
+  the same bytes, so reference values for the binding do not change.
+  **Alters measurements** of every image, as the initrd changes.
 - Bump the shared guest kernel from Linux 6.18.65 to 6.18.67 for the base,
   general-purpose CPU and general-purpose GPU images. The trusted-AML and
   SEV-SNP measurement-register patches apply unchanged; 6.18.66 and 6.18.67

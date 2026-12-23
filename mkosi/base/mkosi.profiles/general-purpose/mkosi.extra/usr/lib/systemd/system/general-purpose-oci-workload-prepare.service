@@ -1,11 +1,12 @@
 [Unit]
-Description=Keep container state on encrypted scratch for a launch-bound OCI workload
+Description=Keep Docker and containerd state on encrypted scratch for a launch-bound OCI workload
 Documentation=https://github.com/confidential-dot-ai/confidential-os-builder/blob/main/docs/GENERAL-PURPOSE.md#oci-workloads
 # Does nothing unless the launch-bound pubkey bundle names a workload.
 ConditionPathExists=/run/confai/operator-pubkey
 # Early boot: docker.socket starts before basic.target and, like containerd and
-# docker.service, only once this has written its marker. The initrd has
-# already mounted /etc and /run.
+# docker.service, checks the ready file this writes. The initrd has already
+# mounted /etc and /run. Both services also require this unit (their
+# drop-ins), so neither runs on stores this failed to move.
 DefaultDependencies=no
 After=local-fs.target
 Before=sockets.target docker.socket containerd.service docker.service shutdown.target
@@ -17,4 +18,4 @@ ExecStart=/usr/lib/confai/general-purpose-oci-workload prepare
 RemainAfterExit=yes
 
 [Install]
-WantedBy=multi-user.target docker.service
+WantedBy=multi-user.target
