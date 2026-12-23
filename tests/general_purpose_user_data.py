@@ -59,6 +59,9 @@ with open(sys.argv[1], "r+b") as disk:
 RUNTIME = ("containerd.service", "docker.socket", "docker.service", "otelcol.service")
 OCI_SCRATCH = "/run/general-purpose-oci-workload/scratch"
 WORKLOAD = 'ghcr.io/stefanprodan/podinfo@sha256:' + "a" * 64
+# What container-runtime-check asks of Docker. The stub containerd below makes
+# the real socket.
+DOCKER_INFO = '{"MemoryLimit":true,"SwapLimit":true,"CpuCfsQuota":true,"PidsLimit":true}'
 AF_ALG = 38
 EAFNOSUPPORT = 97
 # Stands in for the docker CLI in otelcol.service. /run/fake-docker/mode is how
@@ -171,7 +174,10 @@ class UserDataTests(unittest.TestCase):
             wants.mkdir(exist_ok=True)
             (wants / name).symlink_to(f"../{name}")
 
-        (system / "containerd.service").write_text("[Service]\nExecStart=/bin/sleep infinity\n")
+        (system / "containerd.service").write_text(
+            "[Service]\nRuntimeDirectory=containerd\nExecStart=/bin/sleep infinity\n"
+            "ExecStartPre=/usr/bin/python3 -c "
+            "\"import socket; socket.socket(socket.AF_UNIX).bind('/run/containerd/containerd.sock')\"\n")
         (system / "docker.socket").write_text("[Socket]\nListenStream=/run/docker.sock\n")
         # Docker stops its containers through containerd, so it has to stop first.
         (system / "docker.service").write_text(
@@ -206,10 +212,14 @@ class UserDataTests(unittest.TestCase):
         for masked in ("systemd-modules-load.service", "systemd-udevd.service", "systemd-udev-trigger.service",
                        "systemd-sysctl.service", "systemd-remount-fs.service", "console-getty.service"):
             (system / masked).symlink_to("/dev/null")
-        for path in ("usr/local/bin/confos-user-data", "usr/lib/confai/general-purpose-oci-workload",
-                     "etc/docker/daemon.json", "etc/containerd/config.toml"):
+        for path in ("usr/local/bin/confos-user-data", "usr/local/bin/container-runtime-check",
+                     "usr/lib/confai/general-purpose-oci-workload", "etc/docker/daemon.json", "etc/containerd/config.toml"):
             (root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(EXTRA / path, root / path)
+        for path, script in (("usr/local/bin/docker", f"echo '{DOCKER_INFO}'"), ("usr/bin/runc", "exit 0")):
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(f"#!/bin/sh\n{script}\n")
+            (root / path).chmod(0o755)
         (root / "etc/confos/observability").mkdir(parents=True)
         (root / "etc/confos/observability/otelcol.yaml").write_text("")
         (root / "var/lib/user-data").mkdir(parents=True)
@@ -330,6 +340,9 @@ class UserDataTests(unittest.TestCase):
         self.sh(f"test -e {OCI_SCRATCH}/kept")
         self.assert_runtime("active")
 
+    def runtime_check(self):
+        return self.sh("container-runtime-check", check=False)
+
     def test_locked_boot_init_unlock_lock_and_reboot(self):
         self.boot()
         self.assert_runtime("inactive")
@@ -351,6 +364,7 @@ class UserDataTests(unittest.TestCase):
         self.assertEqual("/dev/mapper/user-data", self.sh("findmnt -n -o SOURCE /var/lib/user-data").stdout.strip())
         self.assert_runtime("active")
         self.assertEqual("running", self.sh("systemctl is-system-running").stdout.strip())
+        self.succeeds(self.runtime_check())
         self.assertEqual("", self.sh("ls /run | grep confos-user-data || true").stdout.strip(), "the key must not outlive the command")
         dump = json.loads(self.sh(f"cryptsetup luksDump --dump-json-metadata {self.device}").stdout)
         self.assertEqual("aes-xts-plain64", dump["segments"]["0"]["encryption"])
@@ -393,6 +407,9 @@ class UserDataTests(unittest.TestCase):
         self.boot()
         self.assert_runtime("inactive")
         self.assertEqual("locked", self.status())
+        check = self.runtime_check()
+        self.assertNotEqual(0, check.returncode)
+        self.assertIn("user-data is not unlocked (locked)", check.stderr)
         self.succeeds(self.tool("unlock", key=self.key))
         self.assertEqual("kept\n", self.sh("cat /var/lib/user-data/file").stdout)
         self.assert_runtime("active")
@@ -503,6 +520,9 @@ class UserDataTests(unittest.TestCase):
                 self.assertEqual([], self.mounts(OCI_SCRATCH))
                 self.assert_prepare_reruns()
                 self.assertNotEqual(0, self.sh("mountpoint -q /var/lib/user-data", check=False).returncode)
+                self.succeeds(self.runtime_check())
+                self.sh("systemctl stop containerd.service")
+                self.assertNotEqual(0, self.runtime_check().returncode, "the check passed without containerd")
                 self.poweroff()
 
     def test_workload_roots_on_the_scratch_disk_survive_a_rerun(self):
