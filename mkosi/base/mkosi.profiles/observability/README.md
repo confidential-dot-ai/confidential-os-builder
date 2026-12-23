@@ -6,7 +6,7 @@ telemetry destination. `prometheus-node-exporter` listens on
 by digest and, when Docker is available, scrapes the local exporters and
 serves an aggregated Prometheus endpoint on `127.0.0.1:8889`. It starts and
 stops with Docker, which on general-purpose images waits for the user-data
-disk to be unlocked.
+disk to be unlocked, unless a launch-bound OCI workload runs.
 
 No remote-write URL, OTLP destination, certificate, API key, or customer label
 is included. A later image or provisioning update can add an outbound exporter

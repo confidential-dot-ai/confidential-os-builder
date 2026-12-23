@@ -164,7 +164,7 @@ To set up and use the disk:
    32 to 4096 of them; keep the key file safe, as losing it loses the data:
 
    ```bash
-   openssl rand 64 > user-data.key
+   (umask 077; openssl rand 64 > user-data.key)
    ssh -o UserKnownHostsFile=guest.known_hosts -o StrictHostKeyChecking=yes root@"$GUEST" confos-user-data init < user-data.key
    ```
 
@@ -181,18 +181,21 @@ accept the new key on trust.
 `confos-user-data status` prints `absent`, `uninitialised`, `locked`,
 `unlocked`, `open` (mapped, not mounted) or `foreign` (neither blank nor
 LUKS2). `confos-user-data lock` stops the container runtime and closes the
-disk.
+disk. With an [OCI workload](#oci-workloads), the runtime is on scratch, and
+`init`, `unlock` and `lock` leave it alone.
 
 The command keeps the key in guest RAM and out of process arguments and logs.
 The disk is LUKS2, aes-xts-plain64 with a 512-bit key and an Argon2id keyslot.
 `unlock` checks a copy of the header held in RAM and opens with that copy, so
-a host-written header with a null cipher or another cipher is refused. A
+a header with other settings than `init` writes is refused: another cipher, a
+moved data offset or IV, another sector size, or discards. A
 wrong key fails without touching the disk: only `init` makes a filesystem, and
 `init` refuses a disk that is not blank unless given `--wipe`.
 
 The image never mounts an unencrypted user-data disk. A plaintext disk from an
 earlier image reads as `foreign`. Copy its data off with the earlier image
-before switching; `init --wipe` destroys it.
+before switching. `init --wipe` replaces it but does not erase its old
+plaintext, which the host can still read.
 
 Limits:
 
@@ -304,7 +307,8 @@ other way (for example over attested SSH).
 
 ## Acceptance checks
 
-After launch and `confos-user-data unlock`, from a root SSH session:
+After launch, run `confos-user-data init` on a new disk or `unlock` on a retained
+one. Then, from a root SSH session:
 
 ```bash
 confos-user-data status
