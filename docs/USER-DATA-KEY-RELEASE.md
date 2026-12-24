@@ -72,7 +72,13 @@ service behind a private CA:
   reads the line. Without `ca`, the guest uses the system CA store.
 - `init`: optional. When present it is `true`, and it lets the guest format
   an `uninitialised` disk with the released key. Without it the guest only
-  unlocks.
+  unlocks. Use it only for the first launch with a new disk: `uninitialised`
+  means only that the first 16 MiB are zeros, so a retained disk whose header
+  the host zeroed is formatted too, and a
+  [header backup](GENERAL-PURPOSE.md#persistent-user-data) then no longer
+  recovers its data. Once the disk is formatted, remove the field from the
+  `pubkey` file, replace the service's copy of the file, and launch the next
+  guest with the new file.
 
 `ca` costs no trust: it is in the measured line, and it is not what
 protects the key (see the threat model). It lets you run the service behind
@@ -186,8 +192,8 @@ disk.
 `pubkey` file exists. Without a key-release line it exits at once. With one:
 
 - It acts only on a `locked` disk, or an `uninitialised` one when the line
-  has `"init":true`. It never formats a `foreign` disk and never passes
-  `--wipe`.
+  has `"init":true`, even if that disk held data before its header was
+  zeroed. It never formats a `foreign` disk and never passes `--wipe`.
 - It retries with backoff, from 5 s up to 5 min, while the service is
   unavailable or refuses, and stops once the disk is `unlocked`. A tenant
   can still unlock by hand over SSH; `confos-user-data` holds a lock, so the
