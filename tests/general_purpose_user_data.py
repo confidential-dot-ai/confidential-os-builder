@@ -430,6 +430,17 @@ class UserDataTests(unittest.TestCase):
         self.assertEqual("kept\n", self.sh("cat /var/lib/user-data/file").stdout)
         self.assert_runtime("active")
 
+        # The documented header backup: the key alone does not open the disk.
+        self.sh("cryptsetup luksHeaderBackup \"$(cryptsetup status user-data | awk '$1 == \"device:\" { print $2 }')\" "
+                "--header-backup-file /run/user-data.header")
+        self.succeeds(self.tool("lock"))
+        self.sh(f"dd if=/dev/zero of={self.device} bs=1M count=16 conv=fsync status=none")
+        self.assertEqual("uninitialised", self.status())
+        self.assertNotEqual(0, self.tool("unlock", key=self.key).returncode)
+        self.sh(f"cryptsetup luksHeaderRestore -q {self.device} --header-backup-file /run/user-data.header")
+        self.succeeds(self.tool("unlock", key=self.key))
+        self.assertEqual("kept\n", self.sh("cat /var/lib/user-data/file").stdout)
+
     def unlock_collector(self):
         """Unlock, then wait for otelcol's docker run, which starts after unlock returns."""
         self.sh("rm -f /run/fake-docker/running")

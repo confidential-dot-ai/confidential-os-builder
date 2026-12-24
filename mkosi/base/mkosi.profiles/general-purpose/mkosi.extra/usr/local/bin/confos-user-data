@@ -23,12 +23,15 @@ usage() {
 Usage: confos-user-data COMMAND
 
   status          print absent, uninitialised, locked, unlocked, open or foreign
-  init [--wipe]   format the blank disk with the key on stdin, then unlock it;
-                  --wipe formats a disk that is not blank, without erasing
-                  its old plaintext
+  init [--wipe]   format the disk with the key on stdin, then unlock it, if
+                  its first 16 MiB are zeros; --wipe formats any other disk.
+                  Neither erases old data beyond what it writes
   unlock          open the disk with the key on stdin, mount it at
                   $MOUNTPOINT and start the container runtime
   lock            stop the container runtime, unmount and close the disk
+
+With a launch-bound OCI workload the container runtime is on scratch, and
+init, unlock and lock leave it running.
 
 The key is the exact bytes on stdin, $MIN_KEY_BYTES to $MAX_KEY_BYTES of them, e.g.
   ssh root@GUEST confos-user-data unlock < user-data.key

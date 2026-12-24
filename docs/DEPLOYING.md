@@ -151,12 +151,14 @@ overlays share a 2G RAM tmpfs. See [CONCEPTS.md](CONCEPTS.md).
 ### Persistent data
 
 Everything under `/` is either measured and read-only (the verity root) or
-ephemeral (the state overlays). The general-purpose images have one
+ephemeral (the state overlays). The general-purpose images take one optional
 persistent disk, `user-data`: the host attaches a new one blank, and
 the same one again after a reboot or a replacement. The tenant supplies its
 key over attested SSH after each boot, or the guest fetches it from a
 [key-release service](USER-DATA-KEY-RELEASE.md) the tenant runs. It is encrypted but not
-integrity-protected, so the host can corrupt or roll it back undetected. See
+integrity-protected, so the host can corrupt or roll it back undetected.
+Without the disk, Docker and containerd stay down unless the guest runs an
+OCI workload. See
 [Persistent user-data](GENERAL-PURPOSE.md#persistent-user-data).
 
 Other images have no persistent-disk convention. A workload that needs
