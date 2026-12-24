@@ -28,7 +28,7 @@ a warning.
   the guest's physical interfaces when that is smaller, before Docker starts.
   On a NIC capped at 1400, bridged containers sent packets the NIC could not
   carry, so TLS from them reset. Guests whose NIC allows 1420 or more are
-  unchanged. Networks kept on the user-data disk from an earlier image keep
+  unchanged. Networks kept on the user-data disk from an earlier boot keep
   their MTU until recreated. **Alters measurements** of the `general-purpose` and
   `general-purpose-gpu` images.
 - A launch-bound OCI workload's Docker volumes are on the encrypted scratch
@@ -51,7 +51,7 @@ a warning.
 ### Changed
 - The general-purpose images encrypt the persistent user-data disk with a key
   the tenant supplies after each boot, and never mount it unencrypted. The
-  host attaches the disk blank, with serial `user-data` on virtio-scsi or
+  host attaches a new disk blank, with serial `user-data` on virtio-scsi or
   virtio-blk; the guest refuses two such disks. The `user-data` filesystem
   label is no longer used, and an existing plaintext disk reads as `foreign`
   and is not mounted. After verifying the quote and

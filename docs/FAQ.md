@@ -41,7 +41,7 @@ for SNP, a TDVF-capable OVMF for TDX).
 
 ### Can the host read my data?
 
-Three different answers:
+Four different answers:
 
 - **Guest RAM**: no — encrypted by the hardware with a key the host lacks.
 - **The image (`disk.raw`)**: yes, entirely. It's integrity-protected
@@ -49,6 +49,10 @@ Three different answers:
   secrets to the guest only after attestation.
 - **Scratch disk**: no — encrypted in-guest with a boot-time random key the
   host never sees.
+- **The general-purpose `user-data` disk**: no — encrypted in-guest with a key
+  only the tenant holds. It has no integrity protection, so the host can
+  corrupt it or roll it back. See
+  [Persistent user-data](GENERAL-PURPOSE.md#persistent-user-data).
 
 See [THREAT_MODEL.md](THREAT_MODEL.md) for the full picture.
 

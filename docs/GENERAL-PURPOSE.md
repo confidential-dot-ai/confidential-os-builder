@@ -120,11 +120,12 @@ For KubeVirt, attach:
 - Optionally, a persistent user-data disk with serial `user-data`, on
   virtio-scsi (as Confidential Cloud attaches it) or virtio-blk. The guest
   finds it by that serial in sysfs and refuses to use either disk if two
-  carry it. Attach it as zeros: no filesystem, no label, no partition table. The guest encrypts
-  it with a key from the tenant; see [Persistent user-data](#persistent-user-data).
-  Allow at least 1 GiB: LUKS2 takes the first 16 MiB. Keep the size a multiple
-  of 4 KiB. Retain the disk when replacing the VM and never reformat it during
-  recovery.
+  carry it. Attach a new disk as zeros: no filesystem, no label, no partition
+  table. The guest encrypts it with a key from the tenant; see
+  [Persistent user-data](#persistent-user-data). Allow at least 1 GiB: LUKS2
+  takes the first 16 MiB. Keep the size a multiple of 4 KiB. When replacing
+  the VM, reattach the same disk unchanged: never zero, repartition or
+  reformat a retained disk.
 
 SSH listens on guest port 22; the operator supplies a Service or public port
 forward. There is no host-root handover or serial-root autologin. Host keys
@@ -136,20 +137,21 @@ Docker starts, to the smallest MTU of the guest's physical interfaces when
 that is smaller (1400 on a NIC capped there). It never raises it.
 Docker applies it to the default bridge and to networks created afterwards; it
 stores each network's MTU when it creates it. A user-defined or Compose network
-kept on the user-data disk from an earlier image keeps its old MTU: recreate it
+kept on the user-data disk from an earlier boot keeps its old MTU: recreate it
 (for example `docker compose down` then `up`) to pick up the new value.
 
 ## Persistent user-data
 
-The user-data disk survives reboots and the host only ever sees its
-ciphertext. Neither TDX nor SNP gives the guest a sealing key the operator
+The user-data disk survives reboots, and the host sees only ciphertext of
+what you write to it after `init`. Neither TDX nor SNP gives the guest a sealing key the operator
 cannot reproduce, so the key comes from the tenant, over SSH, after each boot.
 Nothing about it is on the launch disk, which the host can read.
 
-Until it is unlocked, the disk stays closed and containerd, Docker and the
+Until it is unlocked, or when no disk is attached, containerd, Docker and the
 metrics collector stay down, unless the guest runs an
-[OCI workload](#oci-workloads), which keeps Docker on scratch. SSH and the attest port do not wait for it, and
-the boot finishes without failed units.
+[OCI workload](#oci-workloads), which keeps Docker on scratch. SSH and the
+attest port do not wait for the disk, and the boot finishes without failed
+units.
 
 To set up and use the disk:
 
@@ -178,9 +180,31 @@ Every boot makes new host keys, so verify the guest again (steps 1 and 2)
 before each unlock. If SSH reports a changed host key, stop and verify; never
 accept the new key on trust.
 
+Unlocking needs the key and the LUKS2 header, which is in the first 16 MiB of
+the disk. The host can overwrite the header, and the key alone does not
+recover the data. To keep a copy of the header, run these commands in a root
+SSH session while the disk is unlocked:
+
+```bash
+disk=$(cryptsetup status user-data | awk '$1 == "device:" { print $2 }')
+cryptsetup luksHeaderBackup "$disk" --header-backup-file /run/user-data.header
+```
+
+Copy `/run/user-data.header` off the guest, then delete it there. The copy
+opens nothing without the key. To put it back on a locked disk, copy it to
+`/run` and run the following command, then `unlock`:
+
+```bash
+cryptsetup luksHeaderRestore DISK --header-backup-file /run/user-data.header
+```
+
+`DISK` is the device node of the disk with serial `user-data`. The name can
+change between boots, so check it first, for example by size with `lsblk`.
+
 `confos-user-data status` prints `absent`, `uninitialised`, `locked`,
 `unlocked`, `open` (mapped, not mounted) or `foreign` (neither blank nor
-LUKS2). `confos-user-data lock` stops the container runtime and closes the
+LUKS2). `uninitialised` means the first 16 MiB are zeros; the command does
+not read the rest of the disk. `confos-user-data lock` stops the container runtime and closes the
 disk. With an [OCI workload](#oci-workloads), the runtime is on scratch, and
 `init`, `unlock` and `lock` leave it alone.
 
@@ -190,12 +214,14 @@ The disk is LUKS2, aes-xts-plain64 with a 512-bit key and an Argon2id keyslot.
 a header with other settings than `init` writes is refused: another cipher, a
 moved data offset or IV, another sector size, or discards. A
 wrong key fails without touching the disk: only `init` makes a filesystem, and
-`init` refuses a disk that is not blank unless given `--wipe`.
+`init` refuses a disk whose first 16 MiB are not zeros unless given `--wipe`.
 
 The image never mounts an unencrypted user-data disk. A plaintext disk from an
 earlier image reads as `foreign`. Copy its data off with the earlier image
-before switching. `init --wipe` replaces it but does not erase its old
-plaintext, which the host can still read.
+before switching, and its Docker networks and volumes are gone with it.
+`init`, with or without `--wipe`, writes a header and a filesystem and erases
+nothing else: on a reused disk, the old data stays readable by the host until
+new writes cover it. To leave no old plaintext, start from a new disk.
 
 Limits:
 
