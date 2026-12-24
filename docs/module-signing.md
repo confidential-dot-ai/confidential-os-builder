@@ -77,6 +77,7 @@ host keys the attest port vouches for, and
 `general-purpose-oci-workload-prepare.service`, when the launch bundle names a
 workload, mounts the scratch disk if there is one, binds Docker's data root
 from it and sets that root and containerd's in their configurations.
+`otelcol.service` is bound to and follows `docker.service`.
 
 ## Certificate and key
 

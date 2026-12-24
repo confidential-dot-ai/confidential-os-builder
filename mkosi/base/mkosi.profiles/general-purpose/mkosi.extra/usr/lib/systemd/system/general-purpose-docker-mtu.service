@@ -3,10 +3,12 @@ Description=Fit Docker's MTU to the guest's network
 Documentation=https://github.com/confidential-dot-ai/confidential-os-builder/blob/main/docs/GENERAL-PURPOSE.md
 # Interfaces exist once their devices are probed; no address is needed.
 After=systemd-udev-settle.service systemd-networkd.service
-# Before the workload's prepare step, which also rewrites daemon.json, and
-# before docker.service, which reads it. docker.service wants this unit (its
-# drop-in), so socket activation cannot start Docker first.
-Before=docker.service general-purpose-oci-workload-prepare.service
+# After the workload's prepare step, which also rewrites daemon.json and runs
+# before sockets.target, and before docker.service, which reads it.
+# docker.service wants this unit (its drop-in), so socket activation cannot
+# start Docker first.
+After=general-purpose-oci-workload-prepare.service
+Before=docker.service
 
 [Service]
 Type=oneshot

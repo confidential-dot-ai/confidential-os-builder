@@ -19,16 +19,19 @@ the workload, and that grant, too.
 Without the line this does nothing, and the guest is the usual
 general-purpose environment. With it:
 
-  prepare  (before containerd.service and docker.service) moves Docker's
+  prepare  (early in boot, before Docker's units) moves Docker's
            data root and containerd's root, which holds the images and
-           the containers' filesystems, off the host-readable user-data
-           disk: containerd's to the encrypted scratch filesystem itself,
-           mounted under /run, and Docker's to /var/lib/docker-scratch,
-           a directory of that filesystem bound there (/var is an overlay,
-           which cannot hold containers' own overlays, nor those of a
-           runtime nested in a volume). Without a scratch disk containerd's
-           is on the RAM tmpfs /run and Docker's stays on /var. So every
-           boot pulls the image again and Docker checks its digest.
+           the containers' filesystems, off the user-data disk, which
+           stays locked until a tenant unlocks it: containerd's to the
+           encrypted scratch filesystem itself, mounted under /run, and
+           Docker's to /var/lib/docker-scratch, a directory of that
+           filesystem bound there (/var is an overlay, which cannot
+           hold containers' own overlays, nor those of a runtime nested in a
+           volume). Without a scratch disk containerd's is on the RAM
+           tmpfs /run and Docker's stays on /var. So every boot pulls
+           the image again and Docker checks its digest. It then
+           writes /run/general-purpose-oci-workload/ready, which lets the
+           container runtime start without user-data.
            Both daemons require this step: when it fails, neither
            starts, and the failure is this unit's.
   start    (after docker.service) checks again that both are so, in
@@ -58,6 +61,7 @@ DATA_ROOT = "/var/lib/docker-scratch"
 # The mount is not under /run/confai, which is bound read-only.
 SCRATCH_DEVICE = "/dev/mapper/scratch"
 SCRATCH_MOUNT = "/run/general-purpose-oci-workload/scratch"
+READY = "/run/general-purpose-oci-workload/ready"
 # containerd's own root, a top-level key: before the first table.
 CONTAINERD_ROOT_LINE = re.compile(r'^root[ \t]*=[ \t]*(?:"[^"\n]*"|\'[^\'\n]*\')[ \t]*$', re.MULTILINE)
 GPU_CDI_SPEC = "/var/run/cdi/nvidia.yaml"
@@ -155,8 +159,9 @@ def bind_data_root(scratch_device, scratch_mount, data_root, mount_bin):
         raise Invalid(f"cannot bind {source} at {data_root}")
 
 
-def prepare(daemon_json, containerd_config, scratch_device, scratch_mount, data_root, mount_bin):
-    """Point Docker's data root and containerd's root at encrypted scratch, keeping every other setting."""
+def prepare(daemon_json, containerd_config, scratch_device, scratch_mount, data_root, mount_bin, ready):
+    """Point Docker's data root and containerd's root at encrypted scratch,
+    keeping every other setting, then mark the runtime free to start."""
     mount_scratch(scratch_device, scratch_mount, mount_bin)
     # Before either config: a failed mount leaves both stores as they were.
     # A volume on the /var overlay cannot hold the overlays of a container
@@ -176,11 +181,12 @@ def prepare(daemon_json, containerd_config, scratch_device, scratch_mount, data_
             config = json.load(f)
     except FileNotFoundError:
         config = {}
-    if config.get("data-root") == data_root:
-        return
-    # dockerd creates the data root itself.
-    config["data-root"] = data_root
-    replace_file(daemon_json, json.dumps(config, indent=2) + "\n")
+    if config.get("data-root") != data_root:
+        # dockerd creates the data root itself.
+        config["data-root"] = data_root
+        replace_file(daemon_json, json.dumps(config, indent=2) + "\n")
+    with open(ready, "w", encoding="utf-8"):
+        pass
 
 
 def require_prepared(daemon_json, containerd_config, scratch_device, scratch_mount, data_root):
@@ -242,6 +248,7 @@ def main(argv=None):
     parser.add_argument("--scratch-mount", default=SCRATCH_MOUNT)
     parser.add_argument("--data-root", default=DATA_ROOT)
     parser.add_argument("--mount", default="/usr/bin/mount")
+    parser.add_argument("--ready", default=READY)
     parser.add_argument("--docker", default="/usr/bin/docker")
     parser.add_argument("--gpu-cdi-spec", default=GPU_CDI_SPEC)
     parser.add_argument("--docker-socket", default=DOCKER_SOCKET)
@@ -251,7 +258,7 @@ def main(argv=None):
         if spec is None:
             return 0
         if args.step == "prepare":
-            prepare(args.daemon_json, args.containerd_config, args.scratch_device, args.scratch_mount, args.data_root, args.mount)
+            prepare(args.daemon_json, args.containerd_config, args.scratch_device, args.scratch_mount, args.data_root, args.mount, args.ready)
         else:
             start(spec, args.docker, args.gpu_cdi_spec, args.docker_socket,
                   (args.daemon_json, args.containerd_config, args.scratch_device, args.scratch_mount, args.data_root))

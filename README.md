@@ -207,7 +207,8 @@ Undeclared paths—including `/usr` and most of `/etc` in hardened
 profiles—remain read-only. The opt-in [general-purpose profiles](docs/GENERAL-PURPOSE.md)
 also overlays `/boot`, `/etc`, `/opt` and `/usr`; runtime changes are not
 launch-measured. Its persistent `user-data` disk is separate from this
-ephemeral encrypted scratch mechanism.
+ephemeral encrypted scratch mechanism: the tenant supplies its key over SSH
+after each boot.
 
 The disk is **ephemeral**: the initrd rekeys and reformats it on every boot.
 Under SNP or TDX, guest-memory protection hides the ephemeral key, so the host
@@ -217,10 +218,11 @@ memory. In production, attach your own block device with
 `serial=confai-scratch` on the virtio-blk device instead of using `--scratch` (see
 [Deploying](docs/DEPLOYING.md#storage) for the QEMU arguments).
 
-Confidential OS Builder currently has no persistent-disk convention: everything in the guest is
-either measured-and-read-only or ephemeral. A workload that needs durable
+Everything else in the guest is measured and read-only or ephemeral. Only the
+general-purpose images have a persistent disk, encrypted with a tenant key but
+without integrity protection. On other images, a workload that needs durable
 state must attach its own disk and bring its own encryption and integrity
-protection — see [Deploying](docs/DEPLOYING.md#persistent-data).
+protection. See [Deploying](docs/DEPLOYING.md#persistent-data).
 
 ### `confos kernel` — (re)build the custom kernel
 

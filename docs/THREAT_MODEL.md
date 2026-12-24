@@ -137,8 +137,10 @@ When a verifier follows [VERIFYING.md](VERIFYING.md) and the checks pass:
   which is especially important for the attestation-api that composes
   evidence at runtime. This describes the hardened layout, not `general-purpose`,
   which deliberately allows runtime writes and trusts guest administrators and
-  runtime software. Its persistent ext4 user-data volume is neither encrypted
-  nor integrity-protected by this profile and is outside the launch measurement.
+  runtime software. Its persistent user-data disk is LUKS2-encrypted with a
+  key the tenant supplies over attested SSH after each boot; it has no
+  integrity protection, so the host can corrupt or roll it back, and its
+  contents are outside the launch measurement.
   Unrestricted guest networking requires application authentication and
   transport encryption.
 - **Some `/etc` paths intentionally resolve to runtime state** —

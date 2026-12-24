@@ -398,6 +398,9 @@ Boot 2:  upper = empty    -> everything from boot 1 is gone
 All data in the writable state overlays is **ephemeral**. Logs, temporary
 files, and runtime state disappear after shutdown. Persistent workloads need
 a separate data disk with their own confidentiality and integrity protection.
+The general-purpose images ship one such disk, encrypted with a tenant key
+but without integrity protection; see
+[Persistent user-data](GENERAL-PURPOSE.md#persistent-user-data).
 
 The overlays need not consume guest RAM. `confos run --scratch 20G`
 attaches a disk identified by the virtio-block serial `confai-scratch`.

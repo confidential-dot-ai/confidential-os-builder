@@ -77,9 +77,10 @@ class FitTests(unittest.TestCase):
 
 
 class UnitTests(unittest.TestCase):
-    def test_it_runs_before_docker_and_the_workload_prepare_step(self):
+    def test_it_runs_between_the_workload_prepare_step_and_docker(self):
         unit = UNIT.read_text()
-        self.assertIn("Before=docker.service general-purpose-oci-workload-prepare.service", unit)
+        self.assertIn("After=general-purpose-oci-workload-prepare.service", unit.splitlines())
+        self.assertIn("Before=docker.service", unit.splitlines())
         self.assertIn("ExecStart=/usr/lib/confai/general-purpose-docker-mtu", unit)
         dropin = DOCKER_DROPIN.read_text()
         self.assertIn("general-purpose-docker-mtu.service", [w for line in dropin.splitlines()

@@ -38,6 +38,7 @@ class RunnerTests(unittest.TestCase):
         self.containerd.write_text(CONTAINERD_CONFIG)
         self.device = self.dir / "scratch-device"  # absent: a guest without a scratch disk
         self.scratch = self.dir / "run/general-purpose-oci-workload/scratch"
+        self.ready = self.scratch.parent / "ready"
         self.data_root = self.dir / "var/lib/docker-scratch"
         self.mount = self.dir / "mount"
         self.mount.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {self.dir}/mounts\n[ ! -e {self.dir}/mount-fails ] || exit 1\n'
@@ -64,7 +65,7 @@ class RunnerTests(unittest.TestCase):
             [sys.executable, "-I", str(RUNNER), step, "--pubkey", str(self.pubkey), "--daemon-json", str(self.daemon),
              "--containerd-config", str(self.containerd), "--scratch-device", str(self.device),
              "--scratch-mount", str(scratch or self.scratch), *flag,
-             "--mount", str(self.mount),
+             "--mount", str(self.mount), "--ready", str(self.ready),
              "--docker", str(self.docker), "--gpu-cdi-spec", str(self.gpu), "--docker-socket", str(self.socket)],
             capture_output=True, text=True)
 
@@ -81,6 +82,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(self.docker_calls(), [])
         self.assertIn("/var/lib/user-data/docker", self.daemon.read_text())
         self.assertEqual(self.containerd.read_text(), CONTAINERD_CONFIG)
+        self.assertFalse(self.ready.exists())
 
     def test_prepare_moves_only_the_two_stores(self):
         self.bundle({"image": IMAGE})
@@ -95,6 +97,7 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse((self.dir / "mounts").exists())
         self.assertFalse(self.data_root.exists())
         self.assertEqual(self.scratch.stat().st_mode & 0o777, 0o700)
+        self.assertTrue(self.ready.exists())
 
     def test_the_shipped_data_root_is_the_one_its_users_check(self):
         # The path is an interface: a workload that verifies where Docker
@@ -149,6 +152,7 @@ class RunnerTests(unittest.TestCase):
         result = self.run_step("prepare")
         self.assertEqual(result.returncode, 1)
         self.assertIn("cannot mount", result.stderr)
+        self.assertFalse(self.ready.exists())
         self.assertEqual(self.containerd.read_text(), CONTAINERD_CONFIG)
         self.assertIn("/var/lib/user-data/docker", self.daemon.read_text())
 
@@ -159,6 +163,7 @@ class RunnerTests(unittest.TestCase):
         result = self.run_step("prepare")
         self.assertEqual(result.returncode, 1)
         self.assertIn("cannot bind", result.stderr)
+        self.assertFalse(self.ready.exists())
         self.assertEqual(self.containerd.read_text(), CONTAINERD_CONFIG)
         self.assertIn("/var/lib/user-data/docker", self.daemon.read_text())
 
@@ -175,6 +180,7 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("containerd", result.stderr)
                 self.assertIn("/var/lib/user-data/docker", self.daemon.read_text())
+                self.assertFalse(self.ready.exists())
 
     def test_start_refuses_unless_both_stores_were_moved(self):
         self.bundle({"image": IMAGE})
@@ -268,14 +274,16 @@ class UnitTests(unittest.TestCase):
     def test_units_are_ordered_around_docker_and_enabled(self):
         prepare = (UNITS / "general-purpose-oci-workload-prepare.service").read_text()
         start = (UNITS / "general-purpose-oci-workload.service").read_text()
-        self.assertIn("Before=containerd.service docker.service", prepare)
+        # docker.socket, containerd and docker check the ready file it writes.
+        self.assertIn("DefaultDependencies=no", prepare)
+        self.assertIn("Before=sockets.target docker.socket containerd.service docker.service", prepare)
         for daemon in ("containerd", "docker"):  # neither starts when prepare fails
             drop_in = (EXTRA / f"etc/systemd/system/{daemon}.service.d/10-general-purpose-persistent-state.conf").read_text()
             self.assertIn("Requires=general-purpose-oci-workload-prepare.service", drop_in)
             self.assertIn("After=general-purpose-oci-workload-prepare.service", drop_in)
         self.assertIn("After=general-purpose-oci-workload-prepare.service docker.service", start)
-        for unit in (prepare, start):
-            self.assertIn("ConditionPathExists=/run/confai/operator-pubkey", unit)
+        self.assertIn("ConditionPathExists=/run/confai/operator-pubkey", prepare)
+        self.assertIn("ConditionPathExists=/run/general-purpose-oci-workload/ready", start)
         preset = PRESET.read_text().splitlines()
         self.assertIn("enable general-purpose-oci-workload-prepare.service", preset)
         self.assertIn("enable general-purpose-oci-workload.service", preset)

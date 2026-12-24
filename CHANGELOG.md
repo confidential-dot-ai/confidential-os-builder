@@ -28,7 +28,7 @@ a warning.
   the guest's physical interfaces when that is smaller, before Docker starts.
   On a NIC capped at 1400, bridged containers sent packets the NIC could not
   carry, so TLS from them reset. Guests whose NIC allows 1420 or more are
-  unchanged. Networks kept on the user-data disk from an earlier image keep
+  unchanged. Networks kept on the user-data disk from an earlier boot keep
   their MTU until recreated. **Alters measurements** of the `general-purpose` and
   `general-purpose-gpu` images.
 - A launch-bound OCI workload's Docker volumes are on the encrypted scratch
@@ -49,6 +49,23 @@ a warning.
   0.2.17 becomes 0.2.19.
 
 ### Changed
+- The general-purpose images encrypt the persistent user-data disk with a key
+  the tenant supplies after each boot, and never mount it unencrypted. The
+  host attaches a new disk blank, with serial `user-data` on virtio-scsi or
+  virtio-blk; the guest refuses two such disks. The `user-data` filesystem
+  label is no longer used, and an existing plaintext disk reads as `foreign`
+  and is not mounted. After verifying the quote and
+  SSH host keys, the tenant runs `confos-user-data init` once and
+  `confos-user-data unlock` after every boot, with the key on stdin. The disk
+  is LUKS2 aes-xts-plain64 without integrity protection. Until it is
+  unlocked, containerd, Docker and otelcol stay down without failing the
+  boot, unless an OCI workload runs: it needs no user-data disk. otelcol now
+  starts and stops with Docker.
+  The images now install `cryptsetup-bin`, `dmsetup` (for its udev rules)
+  and `e2fsprogs`.
+  See [Persistent user-data](docs/GENERAL-PURPOSE.md#persistent-user-data).
+  **Alters measurements** of the `general-purpose`, `general-purpose-snp`
+  and `general-purpose-gpu` images.
 - The general-purpose CPU and GPU kernels also enable the xtables `REJECT`
   target for IPv4 and IPv6 (`IP_NF_TARGET_REJECT`, `IP6_NF_TARGET_REJECT`)
   and the nftables `reject` expression (`NFT_REJECT`), so a ruleset can

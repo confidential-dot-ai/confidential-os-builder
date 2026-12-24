@@ -1,10 +1,21 @@
 #!/bin/bash
 set -euo pipefail
 
+# A launch-bound OCI workload keeps the runtime on scratch, so user-data may
+# be absent or locked.
+if [[ -e /run/general-purpose-oci-workload/ready ]]; then
+    storage='scratch storage'
+else
+    device=$(findmnt -n -o SOURCE --mountpoint /var/lib/user-data || true)
+    if [[ "$device" != /dev/mapper/user-data ]]; then
+        printf 'user-data is not unlocked (%s): run confos-user-data unlock\n' "$(confos-user-data status)" >&2
+        exit 1
+    fi
+    storage='encrypted user-data'
+fi
 test -x /usr/bin/runc
 test -S /run/containerd/containerd.sock
 test -S /run/docker.sock
-findmnt -n /var/lib/user-data >/dev/null
 # Docker's capability report can overstate CPU-quota support on minimal kernels.
 test -r /sys/fs/cgroup/system.slice/cpu.max
 test -r /sys/fs/cgroup/system.slice/memory.max
@@ -15,4 +26,4 @@ if [[ "$capabilities" != 'true true true true' ]]; then
     printf 'Docker resource enforcement unavailable (memory swap cpu pids): %s\n' "$capabilities" >&2
     exit 1
 fi
-printf 'container runtime and user-data mount ready\n'
+printf 'container runtime ready on %s\n' "$storage"
