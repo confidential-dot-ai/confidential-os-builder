@@ -158,8 +158,8 @@ printf '%s %s %s %s\\n' "$NCCL_NVLS_ENABLE" "$NCCL_CUMEM_HOST_ENABLE" "$NCCL_ENV
         network = (COMMON_EXTRA / "etc/systemd/network/70-container-veth.network").read_text()
         self.assertIn("Kind=veth bridge", network)
         self.assertIn("Unmanaged=yes", network)
-        # The runtime waits, skipped, for the tenant to unlock user-data; nothing
-        # at boot may try to mount it, and nothing mounts it by label.
+        # The runtime skips itself until user-data is mounted, so nothing may
+        # require the mount. Only confos-user-data picks the disk.
         for unit in ("docker.service", "containerd.service", "docker.socket"):
             text = (COMMON_EXTRA / f"etc/systemd/system/{unit}.d/10-general-purpose-persistent-state.conf").read_text()
             self.assertIn("ConditionPathIsMountPoint=|/var/lib/user-data", text)
@@ -172,6 +172,11 @@ printf '%s %s %s %s\\n' "$NCCL_NVLS_ENABLE" "$NCCL_CUMEM_HOST_ENABLE" "$NCCL_ENV
         self.assertFalse(list((COMMON_EXTRA / "etc/systemd/system").glob("var-lib-user*")))
         tool = (COMMON_EXTRA / "usr/local/bin/confos-user-data").read_text()
         self.assertIn("SERIAL=user-data", tool)
+        mount = (COMMON_EXTRA / "usr/lib/systemd/system/general-purpose-user-data.service").read_text().splitlines()
+        self.assertIn("ExecStart=/usr/local/bin/confos-user-data mount-plaintext", mount)
+        self.assertIn("Before=sockets.target docker.socket containerd.service docker.service shutdown.target", mount)
+        self.assertIn("enable general-purpose-user-data.service",
+                      (COMMON_EXTRA / "usr/lib/systemd/system-preset/20-general-purpose.preset").read_text().splitlines())
         packages = (COMMON / "mkosi.conf").read_text()
         for package in ("cryptsetup-bin", "dmsetup", "e2fsprogs"):
             self.assertIn(f"\n    {package}\n", packages)

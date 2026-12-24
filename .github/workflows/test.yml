@@ -71,7 +71,7 @@ jobs:
                   python3 tests/snapshot_security.py
             - name: Boot systemd with the GPU modules latch
               run: python3 tests/gpu_modules_latch_boot.py
-            - name: Boot systemd with an encrypted user-data disk
+            - name: Boot systemd with encrypted and plaintext user-data disks
               run: python3 tests/general_purpose_user_data.py
             - name: Boot systemd with the user-data key fetcher
               run: python3 tests/general_purpose_user_data_key_boot.py

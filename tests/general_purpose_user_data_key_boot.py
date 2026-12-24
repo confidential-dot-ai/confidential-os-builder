@@ -251,8 +251,8 @@ class KeyReleaseBootTests(base.UserDataTests):
                 f.write(self.line + "\n")
         return root
 
-    def attach(self, name, bus):
-        device = super().attach(name, bus)
+    def attach(self, name, bus, make=None):
+        device = super().attach(name, bus, make)
         self.sh(f"touch {DISK_READY}")
         return device
 
@@ -345,6 +345,27 @@ class KeyReleaseBootTests(base.UserDataTests):
         self.assert_running()
         self.poweroff()
         self.assertEqual(before, hashlib.sha256(raw.read_bytes()[:32 << 20]).hexdigest())
+
+    def test_key_line_keeps_a_plaintext_disk_unmounted(self):
+        good = "# confos-user-data-key/v1 " + self.document(init=True)
+        # The fetcher refuses the second line; the disk must stay out all the same.
+        for name, line, bus in (("label only", good, None), ("serial", good, "scsi"),
+                                ("refused line", "#confos-user-data-key/v1 {}", None)):
+            with self.subTest(name):
+                self.line = line
+                self.boot(disks=((f"{name.replace(' ', '-')}.raw", bus, base.PLAINTEXT),))
+                self.wait(lambda: self.fetcher() == "inactive", "the fetcher to exit")
+                self.assertEqual("plaintext", self.status())
+                self.assert_not_mounted()
+                self.assertEqual([], self.requests())
+                logged = self.sh(f"journalctl -u {base.MOUNT_UNIT} --no-pager").stdout
+                self.assertEqual(1, logged.count("the launch line asks for an encrypted one"), logged)
+                for args in (("init", "--wipe"), ("unlock",), ("lock",)):
+                    refused = self.tool(*args, key=self.key)
+                    self.assertNotEqual(0, refused.returncode, args)
+                    self.assertIn("the disk is plaintext, but the launch line asks", refused.stderr)
+                self.assert_running()
+                self.poweroff()
 
     def test_key_bad_answers_leave_the_disk_locked(self):
         self.boot()
