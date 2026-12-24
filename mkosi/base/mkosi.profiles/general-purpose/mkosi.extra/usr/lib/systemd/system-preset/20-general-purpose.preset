@@ -4,6 +4,7 @@ enable containerd.service
 enable docker.service
 enable general-purpose-docker-mtu.service
 enable systemd-timesyncd.service
+enable general-purpose-user-data.service
 enable general-purpose-oci-workload-prepare.service
 enable general-purpose-oci-workload.service
 enable general-purpose-user-data-key.service
