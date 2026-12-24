@@ -22,11 +22,14 @@ general-purpose environment. With it:
   prepare  (early in boot, before Docker's units) moves Docker's
            data root and containerd's root, which holds the images and
            the containers' filesystems, off the user-data disk, which
-           stays locked until a tenant unlocks it: Docker's to /var/lib/docker-scratch, containerd's to the
-           encrypted scratch filesystem itself, mounted under /run (/var
-           is an overlay, which cannot hold containers' own overlays), or
-           to the RAM tmpfs /run without a scratch disk. So every boot
-           pulls the image again and Docker checks its digest. It then
+           stays locked until a tenant unlocks it: containerd's to the
+           encrypted scratch filesystem itself, mounted under /run, and
+           Docker's to /var/lib/docker-scratch, a directory of that
+           filesystem bound there (/var is an overlay, which cannot
+           hold containers' own overlays, nor those of a runtime nested in a
+           volume). Without a scratch disk containerd's is on the RAM
+           tmpfs /run and Docker's stays on /var. So every boot pulls
+           the image again and Docker checks its digest. It then
            writes /run/general-purpose-oci-workload/ready, which lets the
            container runtime start without user-data.
            Both daemons require this step: when it fails, neither
@@ -52,9 +55,9 @@ import tempfile
 MARKER = "# confos-oci-workload/v1 "
 CONTAINER = "confos-workload"
 DATA_ROOT = "/var/lib/docker-scratch"
-# The initrd opens the scratch disk here. prepare mounts it so containerd's
-# root is on the scratch filesystem itself; Docker's data root stays under
-# the /var overlay, whose upper layer is on the same filesystem.
+# The initrd opens the scratch disk here. prepare mounts it so that both
+# stores are on the scratch filesystem itself, not on the /var overlay whose
+# upper layer it holds: containerd's root in it, Docker's data root bound.
 # The mount is not under /run/confai, which is bound read-only.
 SCRATCH_DEVICE = "/dev/mapper/scratch"
 SCRATCH_MOUNT = "/run/general-purpose-oci-workload/scratch"
@@ -144,10 +147,26 @@ def mount_scratch(device, mountpoint, mount_bin):
         raise Invalid(f"cannot mount {device} at {mountpoint}")
 
 
-def prepare(daemon_json, containerd_config, scratch_device, scratch_mount, mount_bin, ready):
+def bind_data_root(scratch_device, scratch_mount, data_root, mount_bin):
+    """Bind a directory of the scratch filesystem at Docker's data root; without the disk it stays on /var."""
+    if not os.path.exists(scratch_device) or os.path.ismount(data_root):
+        return
+    source = os.path.join(scratch_mount, "docker")
+    # dockerd's own mode for its data root.
+    os.makedirs(source, mode=0o710, exist_ok=True)
+    os.makedirs(data_root, mode=0o710, exist_ok=True)
+    if subprocess.run([mount_bin, "--bind", source, data_root], stdin=subprocess.DEVNULL).returncode != 0:
+        raise Invalid(f"cannot bind {source} at {data_root}")
+
+
+def prepare(daemon_json, containerd_config, scratch_device, scratch_mount, data_root, mount_bin, ready):
     """Point Docker's data root and containerd's root at encrypted scratch,
     keeping every other setting, then mark the runtime free to start."""
     mount_scratch(scratch_device, scratch_mount, mount_bin)
+    # Before either config: a failed mount leaves both stores as they were.
+    # A volume on the /var overlay cannot hold the overlays of a container
+    # runtime that runs inside a container.
+    bind_data_root(scratch_device, scratch_mount, data_root, mount_bin)
     # containerd first: a config it cannot move must leave Docker's as it was,
     # so that the two stores never part.
     with open(containerd_config, encoding="utf-8") as f:
@@ -162,27 +181,35 @@ def prepare(daemon_json, containerd_config, scratch_device, scratch_mount, mount
             config = json.load(f)
     except FileNotFoundError:
         config = {}
-    if config.get("data-root") != DATA_ROOT:
+    if config.get("data-root") != data_root:
         # dockerd creates the data root itself.
-        config["data-root"] = DATA_ROOT
+        config["data-root"] = data_root
         replace_file(daemon_json, json.dumps(config, indent=2) + "\n")
     with open(ready, "w", encoding="utf-8"):
         pass
 
 
-def require_prepared(daemon_json, containerd_config, scratch_device, scratch_mount):
+def require_prepared(daemon_json, containerd_config, scratch_device, scratch_mount, data_root):
     """Refuse a guest whose stores were not moved: prepare did not run or failed."""
     try:
         with open(daemon_json, encoding="utf-8") as f:
-            data_root = json.load(f).get("data-root")
+            configured = json.load(f).get("data-root")
         with open(containerd_config, encoding="utf-8") as f:
             root = containerd_root(f.read()).group(0)
     except (OSError, ValueError) as e:
         raise Invalid(f"cannot read where Docker and containerd keep their stores: {e}") from None
-    if data_root != DATA_ROOT or root != f'root = "{scratch_mount}/containerd"':
+    if configured != data_root or root != f'root = "{scratch_mount}/containerd"':
         raise Invalid("Docker's data root or containerd's root is not on encrypted scratch; the prepare step did not complete")
-    if os.path.exists(scratch_device) and not os.path.ismount(scratch_mount):
+    if not os.path.exists(scratch_device):
+        return
+    if not os.path.ismount(scratch_mount):
         raise Invalid(f"{scratch_device} is not mounted at {scratch_mount}; containerd's root is not on encrypted scratch")
+    try:
+        bound = os.stat(data_root).st_dev == os.stat(scratch_mount).st_dev
+    except OSError:
+        bound = False
+    if not bound:
+        raise Invalid(f"{data_root} is not on the filesystem mounted at {scratch_mount}; Docker's data root is not on encrypted scratch itself")
 
 
 def docker(docker_bin, *args, check=True):
@@ -219,6 +246,7 @@ def main(argv=None):
     parser.add_argument("--containerd-config", default="/etc/containerd/config.toml")
     parser.add_argument("--scratch-device", default=SCRATCH_DEVICE)
     parser.add_argument("--scratch-mount", default=SCRATCH_MOUNT)
+    parser.add_argument("--data-root", default=DATA_ROOT)
     parser.add_argument("--mount", default="/usr/bin/mount")
     parser.add_argument("--ready", default=READY)
     parser.add_argument("--docker", default="/usr/bin/docker")
@@ -230,10 +258,10 @@ def main(argv=None):
         if spec is None:
             return 0
         if args.step == "prepare":
-            prepare(args.daemon_json, args.containerd_config, args.scratch_device, args.scratch_mount, args.mount, args.ready)
+            prepare(args.daemon_json, args.containerd_config, args.scratch_device, args.scratch_mount, args.data_root, args.mount, args.ready)
         else:
             start(spec, args.docker, args.gpu_cdi_spec, args.docker_socket,
-                  (args.daemon_json, args.containerd_config, args.scratch_device, args.scratch_mount))
+                  (args.daemon_json, args.containerd_config, args.scratch_device, args.scratch_mount, args.data_root))
     except (Invalid, OSError) as e:
         print(f"general-purpose-oci-workload: {e}", file=sys.stderr)
         return 1

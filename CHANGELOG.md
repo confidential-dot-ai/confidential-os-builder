@@ -23,6 +23,23 @@ a warning.
   `general-purpose-gpu` images.
 
 ### Fixed
+- Docker's bridge MTU fits the guest's network: `general-purpose-docker-mtu.service`
+  lowers the shipped 1420 in `/etc/docker/daemon.json` to the smallest MTU of
+  the guest's physical interfaces when that is smaller, before Docker starts.
+  On a NIC capped at 1400, bridged containers sent packets the NIC could not
+  carry, so TLS from them reset. Guests whose NIC allows 1420 or more are
+  unchanged. Networks kept on the user-data disk from an earlier image keep
+  their MTU until recreated. **Alters measurements** of the `general-purpose` and
+  `general-purpose-gpu` images.
+- A launch-bound OCI workload's Docker volumes are on the encrypted scratch
+  filesystem itself: with a scratch disk, `general-purpose-oci-workload-prepare`
+  binds a directory of it at `/var/lib/docker-scratch`, Docker's data root,
+  whose path is unchanged. On the `/var` overlay a volume could not hold the
+  overlays of a container runtime nested in a container, so a Kubernetes node
+  run as a container started no pod. The workload refuses to start when the
+  data root is not on that filesystem. Without a scratch disk nothing changes.
+  **Alters measurements** of the `general-purpose`, `general-purpose-snp` and
+  `general-purpose-gpu` images.
 - `tdx-measure extract-platform` fails on a CCEL boot variable whose name
   is not `BootOrder` or `Boot####` (upper-case hex), instead of using that
   name as a file name under `boot-vars/`.
@@ -49,6 +66,15 @@ a warning.
   See [Persistent user-data](docs/GENERAL-PURPOSE.md#persistent-user-data).
   **Alters measurements** of the `general-purpose`, `general-purpose-snp`
   and `general-purpose-gpu` images.
+- The general-purpose CPU and GPU kernels also enable the xtables `REJECT`
+  target for IPv4 and IPv6 (`IP_NF_TARGET_REJECT`, `IP6_NF_TARGET_REJECT`)
+  and the nftables `reject` expression (`NFT_REJECT`), so a ruleset can
+  refuse a connection instead of dropping it, and the xtables `statistic`
+  match (`NETFILTER_XT_MATCH_STATISTIC`). Without them kube-proxy's
+  ruleset failed to load in a Kubernetes node run as a container, and no
+  Service address worked. The base kernel is unchanged. **Alters
+  measurements** of the `general-purpose`, `general-purpose-snp` and
+  `general-purpose-gpu` images.
 - The general-purpose CPU and GPU kernels also enable the nftables socket
   expression (`NFT_SOCKET`) and tc's `clsact` and `prio` qdiscs, `matchall`
   classifier and generic action (`NET_SCH_INGRESS`, `NET_SCH_PRIO`,
