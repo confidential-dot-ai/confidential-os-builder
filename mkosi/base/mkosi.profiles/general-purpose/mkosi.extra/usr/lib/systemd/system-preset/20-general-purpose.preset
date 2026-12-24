@@ -2,6 +2,7 @@ enable general-purpose-ssh-host-keys.service
 enable general-purpose-attest.service
 enable containerd.service
 enable docker.service
+enable general-purpose-docker-mtu.service
 enable systemd-timesyncd.service
 enable general-purpose-oci-workload-prepare.service
 enable general-purpose-oci-workload.service

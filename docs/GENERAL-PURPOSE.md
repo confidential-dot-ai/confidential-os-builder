@@ -134,8 +134,15 @@ forward. There is no host-root handover or serial-root autologin. Host keys
 regenerate with the ephemeral `/etc` overlay at every boot; fetch them with a
 quote from the attest port and verify them again after a restart or a
 replacement. sshd can accept connections before attestation-api answers, so
-retry the attest port for a few seconds after boot. Docker's bridge MTU defaults to 1420 for the tested KubeVirt
-network; lower it if the actual underlay requires that.
+retry the attest port for a few seconds after boot. Docker's bridge MTU ships as
+1420, for the tested KubeVirt network. At each boot
+`general-purpose-docker-mtu.service` lowers it, before
+Docker starts, to the smallest MTU of the guest's physical interfaces when
+that is smaller (1400 on a NIC capped there). It never raises it.
+Docker applies it to the default bridge and to networks created afterwards; it
+stores each network's MTU when it creates it. A user-defined or Compose network
+kept on the user-data disk from an earlier image keeps its old MTU: recreate it
+(for example `docker compose down` then `up`) to pick up the new value.
 
 ## Persistent user-data
 
@@ -278,20 +285,27 @@ device, such as the TEE's quote device, or any mount. Leave it out for a workloa
 only serves. The field is part of the bound line, so a verifier that checks
 the line knows whether the workload was given it.
 
-Early in boot, `general-purpose-oci-workload-prepare` moves Docker's data root to
-`/var/lib/docker-scratch` (encrypted scratch, or the RAM tmpfs without a
-scratch disk) and containerd's root, where Docker keeps images and
-containers' filesystems, to `/run/general-purpose-oci-workload/scratch/containerd`
-before either starts. With a scratch disk that path is the encrypted scratch
-filesystem itself, mounted there, because `/var` is an overlay and cannot
-hold containers' own overlays; without one it is the RAM tmpfs `/run`: images
+Early in boot, `general-purpose-oci-workload-prepare` moves Docker's data root,
+which holds its volumes, to `/var/lib/docker-scratch` and containerd's root,
+where Docker keeps images and containers' filesystems, to
+`/run/general-purpose-oci-workload/scratch/containerd` before either starts.
+With a scratch disk both are on the encrypted scratch filesystem itself,
+mounted at `/run/general-purpose-oci-workload/scratch`, with its `docker`
+directory bound at the data root. `/var` is an overlay and cannot hold
+containers' own overlays, nor those of a container runtime that keeps its
+store in a volume, as a Kubernetes node run in a container does. Without a
+scratch disk containerd's root is on the RAM tmpfs `/run`: images
 and containers' filesystems then share its 20% of the guest's memory, and
 because `/run` is mounted `nosuid,nodev`, setuid programs in a container gain
-nothing. A guest that runs large images, or ones that rely on setuid
-programs, needs the scratch disk. The runtime then starts without the
-user-data disk, which may be absent or locked.
+nothing. Docker's data root is then still moved to `/var/lib/docker-scratch`,
+but that path is a directory of the `/var` overlay, itself in
+memory, where a nested runtime's overlays cannot be mounted. A guest that
+runs large images, ones that rely on setuid programs, or a container runtime
+inside a container needs the scratch disk. In this mode the runtime starts
+without the user-data disk, which may be absent or locked.
 
-Both daemons require that step, also after an unlock. When it fails (the mount, or a containerd
+Both daemons require that step, also after an unlock. When it fails (the
+mount, the bind of the data root, which leaves both configurations untouched, or a containerd
 configuration without exactly one top-level `root`), neither starts for that
 boot, the workload does not run, and the failure to read is
 `general-purpose-oci-workload-prepare.service`'s; the same holds for a
@@ -355,3 +369,12 @@ also boot a candidate with `"docker": true` and an image that runs as another
 user than root, and check from that container that the socket is mounted,
 that `docker version` answers, and that a container it starts runs. CI checks
 only the `docker run` arguments.
+
+For a release that changes where an OCI workload's stores are kept, also boot
+a candidate with a workload line and a scratch disk and check on the guest
+that `findmnt --target /var/lib/docker-scratch` names the scratch device and
+that `stat -c %d` differs between `/var/lib` and that directory, so the start
+step would refuse an unbound one. Then run a container whose volume holds a
+nested runtime's store, such as a Kubernetes node in a container, and see it
+start a pod. Boot once without a scratch disk and see Docker start with its
+data root on `/var`. CI runs the script against a stand-in for `mount`.

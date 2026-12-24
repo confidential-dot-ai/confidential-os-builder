@@ -32,6 +32,7 @@ on:
       - tests/general_purpose_oci_workload.py
       - tests/general_purpose_user_data_key.py
       - tests/fixtures/user-data-key/**
+      - tests/general_purpose_docker_mtu.py
       - tests/ci_images.py
       - tests/gpu_module_cache.py
       - mkosi/**
@@ -84,6 +85,7 @@ jobs:
           python3 tests/general_purpose_attest.py
           python3 tests/general_purpose_oci_workload.py
           python3 tests/general_purpose_user_data_key.py
+          python3 tests/general_purpose_docker_mtu.py
           python3 tests/ci_images.py
           python3 tests/gpu_module_cache.py
           python3 tests/host_deps.py
@@ -187,6 +189,10 @@ jobs:
           grep -qx 'CONFIG_NET_SCH_PRIO=y' "$CONFIG"
           grep -qx 'CONFIG_NET_CLS_MATCHALL=y' "$CONFIG"
           grep -qx 'CONFIG_NET_ACT_GACT=y' "$CONFIG"
+          grep -qx 'CONFIG_IP_NF_TARGET_REJECT=y' "$CONFIG"
+          grep -qx 'CONFIG_IP6_NF_TARGET_REJECT=y' "$CONFIG"
+          grep -qx 'CONFIG_NFT_REJECT=y' "$CONFIG"
+          grep -qx 'CONFIG_NETFILTER_XT_MATCH_STATISTIC=y' "$CONFIG"
           grep -qx 'CONFIG_MSEAL_SYSTEM_MAPPINGS=y' "$CONFIG"
           for symbol in CHECKPOINT_RESTORE KCMP USERFAULTFD FUSE_FS TUN FS_VERITY_BUILTIN_SIGNATURES; do
             grep -qx "# CONFIG_${symbol} is not set" "$CONFIG"
