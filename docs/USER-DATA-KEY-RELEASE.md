@@ -31,6 +31,10 @@ it. Golden vectors are in
   line names. Otherwise a network attacker could hand the guest a key of its
   choosing and have a blank disk formatted with it.
 
+- The line also says that this guest uses an encrypted disk. The guest then
+  never mounts a [plaintext disk](GENERAL-PURPOSE.md#plaintext-disks), so the
+  host cannot swap one in and have Docker run from it.
+
 Availability is not promised. With the service down or refusing, the guest
 still boots, with no failed units, and SSH, the attest port and a manual
 `confos-user-data unlock` work as before.
@@ -89,7 +93,8 @@ intermediate, or the service's own certificate.
 sshd reads the line as a comment. Lines end with LF only: a CR stays part of
 the line, so a line ending in CRLF is invalid. The guest refuses the file,
 logs why and fetches nothing if it has more than one such line or an invalid
-one.
+one. It still keeps a plaintext disk unmounted: for that check, any mention of
+`confos-user-data-key/v1` in the file counts.
 
 ## The exchange
 
@@ -186,8 +191,11 @@ disk.
 `pubkey` file exists. Without a key-release line it exits at once. With one:
 
 - It acts only on a `locked` disk, or an `uninitialised` one when the line
-  has `"init":true`. It never formats a `foreign` disk and never passes
-  `--wipe`.
+  has `"init":true`. It never formats a `foreign` or `plaintext` disk and never
+  passes `--wipe`.
+- It sends no request for a `plaintext` disk. That disk stays unmounted, Docker
+  stays down, and `general-purpose-user-data.service` logs the reason. The boot
+  has no failed unit.
 - It retries with backoff, from 5 s up to 5 min, while the service is
   unavailable or refuses, and stops once the disk is `unlocked`. A tenant
   can still unlock by hand over SSH; `confos-user-data` holds a lock, so the

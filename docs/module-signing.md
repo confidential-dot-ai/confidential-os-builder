@@ -71,9 +71,10 @@ drop-in. A login or workload service added to the `gpu` profile needs its own
 those three.
 
 `general-purpose-oci-workload.service` needs no drop-in of its own: it
-requires `docker.service`, which requires the latch. Two helpers do run
+requires `docker.service`, which requires the latch. Three helpers do run
 earlier and start nothing: `general-purpose-ssh-host-keys.service` makes the
-host keys the attest port vouches for, and
+host keys the attest port vouches for,
+`general-purpose-user-data.service` mounts a plaintext user-data disk, and
 `general-purpose-oci-workload-prepare.service`, when the launch bundle names a
 workload, mounts the scratch disk if there is one, binds Docker's data root
 from it and sets that root and containerd's in their configurations.

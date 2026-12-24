@@ -12,6 +12,18 @@ a warning.
 ## [Unreleased]
 
 ### Added
+- The general-purpose images mount a plaintext user-data disk again: an ext4
+  filesystem with label `user-data` on a whole disk, with or without the
+  serial `user-data`. `general-purpose-user-data.service` mounts it at boot,
+  and Docker, containerd and otelcol start without an unlock. The host can read and change this disk. `confos-user-data status`
+  prints `plaintext` for it, and `init`, `unlock` and `lock` refuse it. The guest
+  refuses two disks when each has the serial or the label. A guest whose
+  `pubkey` file has a `# confos-user-data-key/v1` line never mounts a plaintext
+  disk. Without that line the host chooses the kind of disk, so check the
+  status before you send a key. See
+  [Plaintext disks](docs/GENERAL-PURPOSE.md#plaintext-disks).
+  **Alters measurements** of the `general-purpose`, `general-purpose-snp`
+  and `general-purpose-gpu` images.
 - The general-purpose images can unlock the user-data disk at boot without
   anyone logging in. A `# confos-user-data-key/v1` line in the `pubkey` file
   names a key-release service the tenant runs, for example in front of
@@ -64,12 +76,11 @@ a warning.
   0.2.17 becomes 0.2.19.
 
 ### Changed
-- The general-purpose images encrypt the persistent user-data disk with a key
-  the tenant supplies after each boot, and never mount it unencrypted. The
-  host attaches a new disk blank, with serial `user-data` on virtio-scsi or
-  virtio-blk; the guest refuses two such disks. The `user-data` filesystem
-  label is no longer used, and an existing plaintext disk reads as `foreign`
-  and is not mounted. After verifying the quote and
+- The general-purpose images can encrypt the persistent user-data disk with a
+  key the tenant supplies after each boot. The host attaches a new disk blank,
+  with serial `user-data` on virtio-scsi or virtio-blk; the guest refuses two
+  such disks. An existing plaintext disk keeps working unencrypted; see the
+  entry on plaintext disks under Added. After verifying the quote and
   SSH host keys, the tenant runs `confos-user-data init` once and
   `confos-user-data unlock` after every boot, with the key on stdin. The disk
   is LUKS2 aes-xts-plain64 without integrity protection. Until it is

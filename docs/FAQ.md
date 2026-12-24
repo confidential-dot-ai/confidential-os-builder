@@ -49,9 +49,11 @@ Four different answers:
   secrets to the guest only after attestation.
 - **Scratch disk**: no — encrypted in-guest with a boot-time random key the
   host never sees.
-- **The general-purpose `user-data` disk**: no — encrypted in-guest with a key
-  only the tenant holds. It has no integrity protection, so the host can
-  corrupt it or roll it back. See
+- **The general-purpose `user-data` disk**: it depends on the disk. Encrypted
+  in-guest with a key only the tenant holds: no, but it has no integrity
+  protection, so the host can corrupt it or roll it back. A plaintext disk
+  (`confos-user-data status` prints `plaintext`): yes, entirely, and the host
+  can change it, Docker's state included. See
   [Persistent user-data](GENERAL-PURPOSE.md#persistent-user-data).
 
 See [THREAT_MODEL.md](THREAT_MODEL.md) for the full picture.

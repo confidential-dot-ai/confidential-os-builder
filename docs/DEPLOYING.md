@@ -152,12 +152,22 @@ overlays share a 2G RAM tmpfs. See [CONCEPTS.md](CONCEPTS.md).
 
 Everything under `/` is either measured and read-only (the verity root) or
 ephemeral (the state overlays). The general-purpose images take one optional
-persistent disk, `user-data`: the host attaches a new one blank, and
-the same one again after a reboot or a replacement. The tenant supplies its
+persistent disk, `user-data`, of one of two kinds. After a reboot or a
+replacement, the host attaches the same disk again.
+
+For an encrypted disk, the host attaches a new one blank, with serial
+`user-data`. The tenant supplies its
 key over attested SSH after each boot, or the guest fetches it from a
 [key-release service](USER-DATA-KEY-RELEASE.md) the tenant runs. It is encrypted but not
 integrity-protected, so the host can corrupt or roll it back undetected.
-Without the disk, Docker and containerd stay down unless the guest runs an
+
+For a plaintext disk, the host formats the whole disk once as ext4 with label
+`user-data`. The guest mounts it at every boot with no action from the tenant,
+unless the `pubkey` file has a key-release line. The host can read and change
+everything on it, Docker's state included. The guest follows what the disk
+holds, so without that line the host chooses the kind.
+
+Without a mounted disk, Docker and containerd stay down unless the guest runs an
 OCI workload. See
 [Persistent user-data](GENERAL-PURPOSE.md#persistent-user-data).
 

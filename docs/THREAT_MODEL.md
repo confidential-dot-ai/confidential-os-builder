@@ -137,7 +137,8 @@ When a verifier follows [VERIFYING.md](VERIFYING.md) and the checks pass:
   which is especially important for the attestation-api that composes
   evidence at runtime. This describes the hardened layout, not `general-purpose`,
   which deliberately allows runtime writes and trusts guest administrators and
-  runtime software. Its persistent user-data disk is LUKS2-encrypted with a
+  runtime software. Its persistent user-data disk is encrypted or plaintext;
+  see the next item. An encrypted one is LUKS2 with a
   key the tenant supplies over attested SSH after each boot, or that the
   guest fetches from a key-release service the tenant runs
   ([USER-DATA-KEY-RELEASE.md](USER-DATA-KEY-RELEASE.md)). That service and
@@ -148,6 +149,24 @@ When a verifier follows [VERIFYING.md](VERIFYING.md) and the checks pass:
   back, and its contents are outside the launch measurement.
   Unrestricted guest networking requires application authentication and
   transport encryption.
+- **The host chooses the kind of user-data disk on `general-purpose`** — the
+  guest follows what the disk holds at each boot, and mounts a plaintext disk
+  (ext4 with label `user-data`) by itself:
+  - The host can read and write a plaintext disk, Docker's state included, so
+    the host controls what Docker runs from it. That was true of this disk
+    before the guest could encrypt it.
+  - The host can attach a plaintext disk where you expected your encrypted one.
+    Your data stays encrypted on the encrypted disk, but the guest then runs
+    Docker from the host's disk. The quote does not show this. If you rely on
+    the encrypted disk, run `confos-user-data status` after you verify the
+    quote and before you send a key, and treat `plaintext` as a refusal.
+  - That check is not proof. A container the host put on a plaintext disk can
+    run as guest root before you log in, and can then change what the command
+    prints and read a key you send.
+  - A `# confos-user-data-key/v1` line in the launch-bound `pubkey` file closes
+    this path: the guest then never mounts a plaintext disk, and Docker stays
+    down. The host can still withhold the encrypted disk. Without the line,
+    nothing in the guest stops the swap.
 - **Some `/etc` paths intentionally resolve to runtime state** —
   `/etc/ssh` is writable when the ssh profile is enabled so first-boot host
   keys can be generated; this also makes its SSH configuration root-writable.
