@@ -215,8 +215,20 @@ cryptsetup luksHeaderBackup "$disk" --header-backup-file /run/user-data.header
 ```
 
 Copy `/run/user-data.header` off the guest, then delete it there. The copy
-opens nothing without the key. To put it back on a locked disk, copy it to
-`/run` and run the following command, then `unlock`:
+opens nothing without the key.
+
+If a disk that `init` formatted later reports `uninitialised` or `foreign`,
+its header is damaged or gone. Restore the backup and do not run `init`: it
+writes a new header and filesystem over the data, and the backup then no
+longer recovers it. A guest whose launch line has `"init":true` does the same at boot to an
+`uninitialised` disk, so remove that field once the disk is formatted; see
+[Unattended unlock](#unattended-unlock).
+
+To restore the header, stop `general-purpose-user-data-key` so that it cannot
+format the disk meanwhile. Check that `confos-user-data status` prints
+`locked`, `uninitialised` or `foreign`, copy the backup to `/run` and run the
+following command, then `unlock`. Do not restore over a `plaintext` disk: it
+is not the disk `init` formatted, or the host overwrote it.
 
 ```bash
 cryptsetup luksHeaderRestore DISK --header-backup-file /run/user-data.header
@@ -314,6 +326,13 @@ key the line names. The guest pipes the key into `confos-user-data unlock`,
 or `init` for a blank disk when the line has `"init":true`. It retries while
 the service is down or refuses, and a manual unlock over SSH keeps working.
 It sends CPU evidence only, also on `general-purpose-gpu`.
+
+Use `"init":true` only for the first launch with a new disk. A retained disk
+whose first 16 MiB the host zeroed also reads as blank, and the guest would
+format it before you can restore the
+[header backup](#persistent-user-data). Once the disk is formatted, remove
+the field from the `pubkey` file, replace the service's copy of the file, and
+launch the next guest with the new file.
 
 The service can release only a key of 32 to 256 bytes. A disk formatted with
 a longer key still unlocks by hand, but not unattended. To switch such a disk
