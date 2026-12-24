@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Boot systemd with the general-purpose user-data units and run
-confos-user-data against a real LUKS2 device.
+confos-user-data against real LUKS2 and plaintext disks.
 
 systemd runs as PID 1 in a container, with the shipped drop-ins, OCI-workload
 units and otelcol unit around stub container runtimes. The user-data disk is
 a loop device over a sparse file. confos-user-data finds the disk by its
 serial in /sys/block, so a tmpfs over /sys/block shows the loop device with a
-SCSI unit serial page, as virtio-scsi gives it, or a virtio-blk serial file.
+SCSI unit serial page, as virtio-scsi gives it, a virtio-blk serial file, or
+no serial. The disks are attached before sysinit.target, as the kernel does.
 A seccomp rule takes AF_ALG away, as the image kernel has no userspace crypto
 API, so cryptsetup must work without it.
 
@@ -15,6 +16,7 @@ what it made. The container is not privileged; it gets the loop and
 device-mapper devices and CAP_SYS_ADMIN for mount and dm ioctls.
 """
 
+import contextlib
 import json
 from pathlib import Path
 import os
@@ -22,6 +24,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,13 +58,63 @@ with open(sys.argv[1], "r+b") as disk:
         disk.seek(start)
         disk.write(header)
 """
+MOUNT_UNIT = "general-purpose-user-data.service"
+PLAINTEXT = "mkfs.ext4 -q -L user-data"
+# One Linux partition from sector 2048, beside the filesystem's own superblock.
+WRITE_MBR = """
+import struct, sys
+with open(sys.argv[1], "r+b") as disk:
+    disk.seek(446)
+    disk.write(struct.pack("<B3sB3sII", 0, bytes(3), 0x83, bytes(3), 2048, 8192) + bytes(48) + b"\\x55\\xaa")
+"""
 RUNTIME = ("containerd.service", "docker.socket", "docker.service", "otelcol.service")
+OCI_SCRATCH = "/run/general-purpose-oci-workload/scratch"
 WORKLOAD = 'ghcr.io/stefanprodan/podinfo@sha256:' + "a" * 64
 # What container-runtime-check asks of Docker. The stub containerd below makes
 # the real socket.
 DOCKER_INFO = '{"MemoryLimit":true,"SwapLimit":true,"CpuCfsQuota":true,"PidsLimit":true}'
 AF_ALG = 38
 EAFNOSUPPORT = 97
+# Stands in for the docker CLI in otelcol.service. /run/fake-docker/mode is how
+# far the collector's container got when the unit stops, as Docker 29 behaves:
+# pulling (docker stop fails, the CLI exits 143 on SIGTERM), created (docker
+# stop does nothing and the forwarded SIGTERM is lost), starting (PID 1 ignores
+# SIGTERM, so it is killed: 137) or go-start (Go exits 2 on SIGTERM).
+FAKE_DOCKER = """#!/bin/bash
+state=/run/fake-docker
+mode=$(cat $state/mode 2>/dev/null || echo running)
+case $1 in
+run)
+    mkdir -p $state
+    rm -f $state/exit
+    if [[ $mode == pulling ]]; then trap 'exit 143' TERM; else trap '' TERM; fi
+    touch $state/running
+    until [[ -e $state/exit ]]; do sleep 0.1; done
+    exit "$(cat $state/exit)" ;;
+stop)
+    case $mode in
+    pulling) echo "Error response from daemon: No such container: $4" >&2; exit 1 ;;
+    created) echo starting > $state/mode ;;
+    starting) echo 137 > $state/exit ;;
+    go-start) echo 2 > $state/exit ;;
+    *) echo 0 > $state/exit ;;
+    esac ;;
+esac
+"""
+# Stands in for the initrd with a confai-scratch disk: a plain dm-crypt
+# mapping named scratch, formatted ext4 and mounted under the state overlays.
+STAGE_SCRATCH = """#!/bin/sh
+set -e
+device=$(losetup -f)
+test -b $device || mknod $device b 7 ${device#/dev/loop}
+losetup $device /disk/scratch.raw
+echo $device > /run/scratch-loop
+cryptsetup open --batch-mode --type plain --cipher aes-xts-plain64 --key-size 512 \\
+    --key-file /dev/urandom --keyfile-size 64 $device scratch
+mkfs.ext4 -q /dev/mapper/scratch
+mkdir -p /state
+mount /dev/mapper/scratch /state
+"""
 
 
 def docker(*args, **kwargs):
@@ -76,12 +129,32 @@ def device_major(name):
     raise unittest.SkipTest(f"the kernel has no {name} driver")
 
 
+def mapped(sys_block=Path("/sys/block")):
+    """The names of the host's device-mapper devices, which every container shares."""
+    names = set()
+    for block in sys_block.glob("dm-*"):
+        # Another run may close its device between the glob and the read.
+        with contextlib.suppress(OSError):
+            names.add((block / "dm/name").read_text().strip())
+    return names
+
+
 def strip_exec(text, command="/bin/sleep infinity"):
     """The unit with its commands replaced by one stub command."""
     lines = [line for line in text.splitlines() if not re.match(r"Exec(Start|StartPre|Stop)=", line)]
     service = lines.index("[Service]")
     lines.insert(service + 1, f"ExecStart={command}")
     return "\n".join(lines) + "\n"
+
+
+class MappedTests(unittest.TestCase):
+    def test_skips_a_device_that_disappears(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_block = Path(tmp)
+            (sys_block / "dm-0/dm").mkdir(parents=True)
+            (sys_block / "dm-0/dm/name").write_text("user-data\n")
+            (sys_block / "dm-1").mkdir()
+            self.assertEqual({"user-data"}, mapped(sys_block))
 
 
 class UserDataTests(unittest.TestCase):
@@ -113,6 +186,7 @@ class UserDataTests(unittest.TestCase):
         self.disk.mkdir()
         self.key = os.urandom(64)
         self.loops = {}
+        self.scratch = False
 
     def rootfs(self, workload):
         root = self.dir / "rootfs"
@@ -133,16 +207,25 @@ class UserDataTests(unittest.TestCase):
         (system / "docker.socket").write_text("[Socket]\nListenStream=/run/docker.sock\n")
         # Docker stops its containers through containerd, so it has to stop first.
         (system / "docker.service").write_text(
-            "[Unit]\nRequires=docker.socket\nAfter=docker.socket\n[Service]\nExecStart=/bin/sleep infinity\n"
+            # Docker's own unit limits starts as this does.
+            "[Unit]\nRequires=docker.socket\nAfter=docker.socket\nStartLimitBurst=3\nStartLimitIntervalSec=60\n"
+            "[Service]\nExecStart=/bin/sleep infinity\n"
             "ExecStop=-/bin/sh -c 'systemctl is-active -q containerd.service && touch /run/docker-stopped-first'\n")
         for unit in ("containerd.service", "docker.service", "docker.socket"):
             shutil.copytree(EXTRA / f"etc/systemd/system/{unit}.d", system / f"{unit}.d")
-        (system / "otelcol.service").write_text(strip_exec(OTELCOL.read_text()))
+        shutil.copy2(OTELCOL, system / "otelcol.service")
+        (root / "usr/bin").mkdir(parents=True)
+        (root / "usr/bin/docker").write_text(FAKE_DOCKER)
+        (root / "usr/bin/docker").chmod(0o755)
         units = EXTRA / "usr/lib/systemd/system"
         (system / "general-purpose-oci-workload-prepare.service").write_text(
             (units / "general-purpose-oci-workload-prepare.service").read_text())
         (system / "general-purpose-oci-workload.service").write_text(
             strip_exec((units / "general-purpose-oci-workload.service").read_text(), "/bin/true"))
+        (system / MOUNT_UNIT).write_text((units / MOUNT_UNIT).read_text())
+        (system / "disks-attached.service").write_text(
+            "[Unit]\nDefaultDependencies=no\nBefore=sysinit.target\n[Service]\nType=oneshot\n"
+            "ExecStart=/bin/sh -c 'until test -e /run/disks-attached; do sleep 0.1; done'\n")
         # Stands in for the initrd, which stages the launch-bound bundle.
         (system / "stage-pubkey.service").write_text(
             "[Unit]\nDefaultDependencies=no\nConditionPathExists=/pubkey\n"
@@ -153,6 +236,8 @@ class UserDataTests(unittest.TestCase):
                              ("sockets.target", "docker.socket"), ("docker.service", "otelcol.service"),
                              ("multi-user.target", "general-purpose-oci-workload-prepare.service"),
                              ("multi-user.target", "general-purpose-oci-workload.service"),
+                             ("multi-user.target", MOUNT_UNIT),
+                             ("sysinit.target", "disks-attached.service"),
                              ("sysinit.target", "stage-pubkey.service")):
             enable(target, name)
         (system / "default.target").symlink_to("/usr/lib/systemd/system/multi-user.target")
@@ -170,12 +255,27 @@ class UserDataTests(unittest.TestCase):
         (root / "etc/confos/observability").mkdir(parents=True)
         (root / "etc/confos/observability/otelcol.yaml").write_text("")
         (root / "var/lib/user-data").mkdir(parents=True)
+        if self.scratch:
+            (root / "usr/local/sbin").mkdir(parents=True)
+            (root / "usr/local/sbin/stage-scratch").write_text(STAGE_SCRATCH)
+            (root / "usr/local/sbin/stage-scratch").chmod(0o755)
+            (system / "stage-scratch.service").write_text(
+                "[Unit]\nDefaultDependencies=no\nBefore=general-purpose-oci-workload-prepare.service\n"
+                "[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/local/sbin/stage-scratch\n")
+            enable("sysinit.target", "stage-scratch.service")
         if workload:
             (root / "pubkey").write_text("# confos-oci-workload/v1 " + json.dumps({"image": WORKLOAD}) + "\n")
         return root
 
-    def boot(self, workload=False, disk=True):
-        """Start a container, attach the disk as a loop device and wait for the boot to finish."""
+    def boot(self, workload=False, disks=(("user-data.raw", "scsi", None),), scratch=False):
+        """Start a container, attach each (file, bus, command that formats it) and wait for the boot to finish."""
+        self.scratch = scratch
+        # Another run's mapping of the same name would be taken for this one's.
+        deadline = time.monotonic() + 300
+        while busy := {"user-data", "scratch"} & mapped():
+            if time.monotonic() > deadline:
+                self.fail(f"another run still maps {busy}")
+            time.sleep(1)
         loop, dm = self.majors
         container = docker(
             "create", "--cap-add", "SYS_ADMIN", "--security-opt", f"seccomp={self.seccomp}",
@@ -191,18 +291,29 @@ class UserDataTests(unittest.TestCase):
         self.container = container
         self.loops[container] = []
         self.sh(f"mkdir -p {FAKE_BLOCK} && mount --bind {FAKE_BLOCK} /sys/block")
-        if disk:
-            self.device = self.attach("user-data.raw", "scsi")
+        if scratch:
+            # stage-scratch picks a free loop device too.
+            self.sh("until test -e /run/scratch-loop; do sleep 0.1; done", timeout=60)
+        devices = [self.attach(*disk) for disk in disks]
+        self.device = devices[0] if devices else None
+        self.sh("touch /run/disks-attached")
         result = self.sh("until test -S /run/systemd/private; do sleep 0.2; done; systemctl is-system-running --wait",
                          check=False, timeout=120)
         self.assertEqual("running", result.stdout.strip(), result.stderr + self.sh(
             "systemctl --failed --no-legend", check=False).stdout + docker("logs", container).stderr.decode()[-2000:])
+        self.assert_no_ordering_cycle()
         return container
 
-    def attach(self, name, bus):
-        """Attach /disk/<name> as a loop device that sysfs shows with serial user-data."""
+    def assert_no_ordering_cycle(self):
+        verify = self.sh("systemd-analyze verify --man=no default.target 2>&1", check=False).stdout
+        self.assertNotIn("ordering cycle", verify)
+
+    def attach(self, name, bus, make=None):
+        """Attach /disk/<name> as a loop device that sysfs shows with serial user-data, or without one if bus is None."""
         if not (self.disk / name).exists():
             self.sh(f"truncate -s 256M /disk/{name}")
+            if make:
+                self.sh(f"{make} /disk/{name}")
         # The container's /dev holds no node for a loop device the host
         # has not used yet.
         device = self.sh(
@@ -213,17 +324,28 @@ class UserDataTests(unittest.TestCase):
         if bus == "scsi":
             # Header, then the serial padded as QEMU may pad it.
             self.sh(f"mkdir -p {entry}/device && printf '\\0\\200\\0\\012user-data ' > {entry}/device/vpd_pg80")
+        elif bus == "virtio":
+            self.sh(f"mkdir -p {entry}/device && echo user-data > {entry}/serial")
         else:
-            self.sh(f"mkdir -p {entry} && echo user-data > {entry}/serial")
+            self.sh(f"mkdir -p {entry}/device")
         return device
+
+    def hide(self, device):
+        """Take a device out of sysfs, as an unplugged disk."""
+        self.sh(f"rm -r {FAKE_BLOCK}/{device.removeprefix('/dev/')}")
 
     def poweroff(self, container=None):
         """Remove the container, first detaching the host-global devices it made."""
         container = container or self.container
-        devices = self.loops.pop(container, [])
-        if devices:
-            self.sh(f"umount /var/lib/user-data; cryptsetup close user-data; umount /sys/block; "
-                    f"losetup -d {' '.join(devices)}", check=False, container=container)
+        if container in self.loops:
+            devices = " ".join(self.loops.pop(container))
+            self.sh(f"umount /var/lib/user-data; cryptsetup close user-data; umount /sys/block; losetup -d {devices}; "
+                    # The boot may still be mounting it when a test fails early.
+                    "if test -e /run/scratch-loop; then for i in $(seq 20); do "
+                    "awk '$(NF-1) == \"/dev/mapper/scratch\" {print $5}' /proc/self/mountinfo | xargs -r umount; "
+                    "{ ! test -e /dev/mapper/scratch || cryptsetup close scratch; } && break; sleep 0.5; done; "
+                    "losetup -d $(cat /run/scratch-loop); fi",
+                    check=False, container=container)
         docker("rm", "-f", container)
 
     def sh(self, script, check=True, stdin=b"", timeout=300, container=None):
@@ -250,6 +372,33 @@ class UserDataTests(unittest.TestCase):
     def assert_runtime(self, state):
         self.assertEqual({unit: state for unit in RUNTIME}, self.active(RUNTIME))
         self.assertEqual("", self.sh("systemctl --failed --no-legend").stdout.strip())
+
+    def mounts(self, target):
+        """Root, type and source of every mount on target, stacked ones included."""
+        return self.sh(f"awk '$5 == \"{target}\" {{print $4, $(NF-2), $(NF-1)}}' /proc/self/mountinfo").stdout.splitlines()
+
+    def assert_prepare_reruns(self):
+        """A second run of the prepare step mounts nothing more and keeps containerd's data."""
+        mounted = self.mounts(OCI_SCRATCH)
+        self.sh(f"touch {OCI_SCRATCH}/kept")
+        self.sh("systemctl restart general-purpose-oci-workload-prepare.service docker.service")
+        self.assertEqual(mounted, self.mounts(OCI_SCRATCH))
+        self.sh(f"test -e {OCI_SCRATCH}/kept")
+        self.assert_runtime("active")
+
+    def assert_not_mounted(self):
+        self.assertNotEqual(0, self.sh("test -b /dev/mapper/user-data", check=False).returncode)
+        self.assertNotEqual(0, self.sh("mountpoint -q /var/lib/user-data", check=False).returncode)
+        self.assert_runtime("inactive")
+
+    def assert_plaintext(self, device):
+        self.assertEqual("plaintext", self.status())
+        self.assertEqual(device, self.sh("findmnt -n -o SOURCE /var/lib/user-data").stdout.strip())
+        for args in (("init",), ("init", "--wipe"), ("unlock",), ("lock",)):
+            refused = self.tool(*args, key=self.key)
+            self.assertNotEqual(0, refused.returncode, args)
+            self.assertIn("the disk is plaintext and mounted by the image itself", refused.stderr)
+            self.assertEqual(1, len(refused.stderr.splitlines()), refused.stderr)
 
     def runtime_check(self):
         return self.sh("container-runtime-check", check=False)
@@ -336,12 +485,49 @@ class UserDataTests(unittest.TestCase):
         self.succeeds(self.tool("unlock", key=self.key))
         self.assertEqual("kept\n", self.sh("cat /var/lib/user-data/file").stdout)
 
+    def unlock_collector(self):
+        """Unlock, then wait for otelcol's docker run, which starts after unlock returns."""
+        self.sh("rm -f /run/fake-docker/running")
+        self.succeeds(self.tool("unlock", key=self.key))
+        self.sh("until test -e /run/fake-docker/running; do sleep 0.1; done", timeout=60)
+
+    def test_lock_right_after_unlock_leaves_no_failed_unit(self):
+        self.boot()
+        self.succeeds(self.tool("init", key=self.key))
+        self.succeeds(self.tool("lock"))
+        for mode in ("pulling", "created", "starting", "go-start"):
+            with self.subTest(mode):
+                self.sh(f"mkdir -p /run/fake-docker && echo {mode} > /run/fake-docker/mode")
+                self.unlock_collector()
+                self.succeeds(self.tool("lock"))
+                self.assertEqual("locked", self.status())
+                self.assert_runtime("inactive")
+                self.sh("rm /run/fake-docker/mode; systemctl reset-failed")
+        # A collector that exits 2 on its own still restarts.
+        self.unlock_collector()
+        self.sh("echo 2 > /run/fake-docker/exit; "
+                "until [ $(systemctl show -P NRestarts otelcol.service) = 1 ] && systemctl is-active -q otelcol.service; "
+                "do sleep 0.5; done", timeout=60)
+        self.assert_runtime("active")
+
+    def test_unlocks_again_within_docker_start_limit(self):
+        self.boot()
+        self.succeeds(self.tool("init", key=self.key))
+        for attempt in range(4):
+            with self.subTest(attempt=attempt):
+                self.succeeds(self.tool("lock"))
+                self.succeeds(self.tool("unlock", key=self.key))
+                self.assert_runtime("active")
+
     def test_never_mounts_what_it_did_not_format(self):
         self.boot()
         cases = {
-            "plaintext ext4": (f"mkfs.ext4 -q -L user-data {self.device}", "never mounts it unencrypted"),
+            "ext4 with another label": (f"mkfs.ext4 -q -L data {self.device}", "neither a LUKS2 header"),
+            "ext2 with the label": (f"mkfs.ext2 -q -L user-data {self.device}", "neither a LUKS2 header"),
+            "partition table": (f"{PLAINTEXT} {self.device} && python3 -c '{WRITE_MBR}' {self.device}",
+                                "neither a LUKS2 header"),
             "LUKS1": (f"cryptsetup luksFormat -q --type luks1 --pbkdf-force-iterations 1000 --key-file /tmp/key {self.device}",
-                      "never mounts it unencrypted"),
+                      "neither a LUKS2 header"),
             # Opened with the right key, this would map the disk as plaintext.
             "null cipher": (f"cryptsetup luksFormat -q --type luks2 --cipher cipher_null-ecb --key-size 0 "
                             f"--pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key {self.device}",
@@ -364,20 +550,21 @@ class UserDataTests(unittest.TestCase):
         for name, (make, refusal) in cases.items():
             with self.subTest(name):
                 self.sh(f"wipefs -qa {self.device}; dd if=/dev/zero of={self.device} bs=1M count=17 status=none; "
-                        f"head -c 64 /dev/urandom > /tmp/key; {make}; cp /tmp/key /tmp/disk-key")
+                        f"head -c 64 /dev/urandom > /tmp/key; {make} && cp /tmp/key /tmp/disk-key")
                 result = self.sh("confos-user-data unlock < /tmp/disk-key", check=False)
                 self.assertNotEqual(0, result.returncode)
                 self.assertIn(refusal, result.stderr)
-                self.assertNotEqual(0, self.sh("test -b /dev/mapper/user-data", check=False).returncode)
-                self.assertNotEqual(0, self.sh("mountpoint -q /var/lib/user-data", check=False).returncode)
                 self.assertNotEqual(0, self.sh("confos-user-data init < /tmp/disk-key", check=False).returncode)
-                self.assert_runtime("inactive")
+                # More starts than systemd's rate limit allows.
+                self.sh(f"systemctl reset-failed {MOUNT_UNIT}; systemctl start {MOUNT_UNIT}")
+                self.assert_not_mounted()
         self.assertEqual(0, self.sh("confos-user-data init --wipe < /tmp/disk-key", check=False).returncode)
         self.assertEqual("unlocked", self.status())
 
     def test_finds_the_disk_on_either_bus_and_refuses_two(self):
-        self.boot(disk=False)
+        self.boot(disks=())
         self.assertEqual("absent", self.status())
+        self.assert_runtime("inactive")
         self.attach("blk.raw", "virtio")
         self.succeeds(self.tool("init", key=self.key))
         self.succeeds(self.tool("lock"))
@@ -386,12 +573,90 @@ class UserDataTests(unittest.TestCase):
             result = self.tool(*args, key=self.key)
             self.assertNotEqual(0, result.returncode)
             self.assertIn("more than one disk has serial user-data", result.stderr)
-        self.assertNotEqual(0, self.sh("test -b /dev/mapper/user-data", check=False).returncode)
+        self.assert_not_mounted()
+
+    def test_a_plaintext_disk_is_mounted_at_every_boot(self):
+        for bus in (None, "scsi", "virtio"):
+            with self.subTest(bus=bus):
+                name = f"{bus}.raw"
+                for boot in range(2):
+                    self.boot(disks=((name, bus, PLAINTEXT),))
+                    self.assert_runtime("active")
+                    self.assert_plaintext(self.device)
+                    check = self.runtime_check()
+                    self.succeeds(check)
+                    self.assertIn("plaintext user-data", check.stdout)
+                    self.sh("echo kept > /var/lib/user-data/file" if boot == 0 else "grep -qx kept /var/lib/user-data/file")
+                    self.sh(f"systemctl start {MOUNT_UNIT}")
+                    self.assert_runtime("active")
+                    self.poweroff()
+
+    def test_a_mounted_plaintext_disk_shows_after_the_host_swaps_it(self):
+        self.boot(disks=(("plain.raw", None, PLAINTEXT),))
+        self.hide(self.device)
+        self.assert_plaintext(self.device)
+        self.attach("blank.raw", "scsi")
+        self.assert_plaintext(self.device)
+
+    def test_boot_leaves_every_other_disk_alone(self):
+        luks = f"head -c 64 /dev/urandom > /tmp/key; cryptsetup luksFormat -q --type luks2 {LAYOUT} --pbkdf pbkdf2 --pbkdf-force-iterations 1000 --key-file /tmp/key"
+        for state, make in (("uninitialised", None), ("locked", luks), ("foreign", "mkfs.ext4 -q -L data")):
+            with self.subTest(state):
+                self.boot(disks=((f"{state}.raw", "scsi", make),))
+                self.assertEqual(state, self.status())
+                self.assert_not_mounted()
+                self.poweroff()
+
+    def test_boot_refuses_two_candidates(self):
+        for name, disks in {
+            "two labels": (("a.raw", None, PLAINTEXT), ("b.raw", None, PLAINTEXT)),
+            "label and blank serial": (("a.raw", None, PLAINTEXT), ("blank.raw", "scsi", None)),
+            "two serials": (("blank.raw", "scsi", None), ("blank2.raw", "virtio", None)),
+        }.items():
+            with self.subTest(name):
+                self.boot(disks=disks)
+                self.assert_not_mounted()
+                self.assertIn("more than one disk", self.sh(f"journalctl -u {MOUNT_UNIT}").stdout)
+                for args in (("status",), ("init", "--wipe"), ("unlock",), ("lock",)):
+                    refused = self.tool(*args, key=self.key)
+                    self.assertNotEqual(0, refused.returncode, args)
+                    self.assertIn("more than one disk", refused.stderr)
+                self.poweroff()
+
+    def test_a_plaintext_disk_attached_after_boot_waits_for_a_start_by_hand(self):
+        self.boot(disks=())
+        self.assert_runtime("inactive")
+        device = self.attach("late.raw", None, PLAINTEXT)
+        self.assertEqual("plaintext", self.status())
+        self.assert_not_mounted()
+        self.sh(f"systemctl start {MOUNT_UNIT}")
+        self.sh("timeout 60 sh -c 'until systemctl is-active -q otelcol.service; do sleep 0.2; done'")
+        self.assert_runtime("active")
+        self.assert_plaintext(device)
+
+    def test_the_tenants_own_use_of_the_label_is_not_a_candidate(self):
+        self.boot()
+        self.succeeds(self.tool("init", key=self.key))
+        self.sh("e2label /dev/mapper/user-data user-data")
+        loop = self.attach("loop.raw", None, PLAINTEXT)
+        self.sh(f"rmdir {FAKE_BLOCK}/{loop.removeprefix('/dev/')}/device; mkdir {FAKE_BLOCK}/mapper")
+        self.assertEqual("unlocked", self.status())
+
+    def test_workload_mounts_a_plaintext_disk_and_keeps_the_runtime_on_scratch(self):
+        self.boot(workload=True, disks=(("plain.raw", None, PLAINTEXT),))
+        self.assert_runtime("active")
+        self.assert_plaintext(self.device)
+        self.assertEqual("/var/lib/docker-scratch", json.loads(self.sh("cat /etc/docker/daemon.json").stdout)["data-root"])
+        self.assertIn('root = "/run/general-purpose-oci-workload/scratch/containerd"',
+                      self.sh("cat /etc/containerd/config.toml").stdout)
+        check = self.runtime_check()
+        self.succeeds(check)
+        self.assertIn("scratch storage", check.stdout)
 
     def test_workload_runs_with_user_data_absent_or_locked(self):
         for disk in (False, True):
             with self.subTest(disk=disk):
-                self.boot(workload=True, disk=disk)
+                self.boot(workload=True, disks=(("user-data.raw", "scsi", None),) if disk else ())
                 if disk:
                     self.succeeds(self.tool("init", key=self.key))
                     self.succeeds(self.tool("lock"))
@@ -404,13 +669,26 @@ class UserDataTests(unittest.TestCase):
                 self.assertEqual("active", self.active(["general-purpose-oci-workload.service"])["general-purpose-oci-workload.service"])
                 daemon = json.loads(self.sh("cat /etc/docker/daemon.json").stdout)
                 self.assertEqual("/var/lib/docker-scratch", daemon["data-root"])
-                self.assertIn('root = "/run/general-purpose-oci-workload/scratch/containerd"',
-                              self.sh("cat /etc/containerd/config.toml").stdout)
+                self.assertIn(f'root = "{OCI_SCRATCH}/containerd"', self.sh("cat /etc/containerd/config.toml").stdout)
+                self.assertEqual([], self.mounts(OCI_SCRATCH))
+                self.assert_prepare_reruns()
                 self.assertNotEqual(0, self.sh("mountpoint -q /var/lib/user-data", check=False).returncode)
                 self.succeeds(self.runtime_check())
                 self.sh("systemctl stop containerd.service")
                 self.assertNotEqual(0, self.runtime_check().returncode, "the check passed without containerd")
                 self.poweroff()
+
+    def test_workload_roots_on_the_scratch_disk_survive_a_rerun(self):
+        (self.disk / "scratch.raw").write_bytes(b"")
+        os.truncate(self.disk / "scratch.raw", 256 << 20)
+        self.boot(workload=True, scratch=True)
+        self.assert_runtime("active")
+        # A second mount of the initrd's filesystem, which stays mounted.
+        for target in (OCI_SCRATCH, "/state"):
+            self.assertEqual(["/ ext4 /dev/mapper/scratch"], self.mounts(target))
+        self.assert_prepare_reruns()
+        self.poweroff()
+        self.assertNotIn("scratch", mapped(), "the scratch mapping must not outlive the test")
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@ qemu-system-x86_64 \
 | [Threat model](docs/THREAT_MODEL.md) | What confos images defend against, trust assumptions, explicit non-goals |
 | [Deploying](docs/DEPLOYING.md) | Production host requirements, KubeVirt, scratch disks, operational policy |
 | [General-purpose images](docs/GENERAL-PURPOSE.md) | Opt-in CPU/GPU CVMs: Docker, package installs, open networking and SSH; GPU adds CDI and NCCL |
+| [User-data key release](docs/USER-DATA-KEY-RELEASE.md) | The protocol a general-purpose guest uses to fetch its disk key from a tenant-run service at boot |
 | [Manifest reference](docs/MANIFEST.md) | Every `manifest.json` field and its role in verification |
 | [Versioning](docs/VERSIONING.md) | Version scheme and what invalidates published measurements |
 | [Concepts](docs/CONCEPTS.md) | Ground-up explanations: UEFI, UKI, dm-verity, IGVM, measured boot |
@@ -208,7 +209,8 @@ profiles—remain read-only. The opt-in [general-purpose profiles](docs/GENERAL-
 also overlays `/boot`, `/etc`, `/opt` and `/usr`; runtime changes are not
 launch-measured. Its persistent `user-data` disk is separate from this
 ephemeral encrypted scratch mechanism: the tenant supplies its key over SSH
-after each boot.
+after each boot, or the host attaches it as a plaintext filesystem, which the
+host can read and change.
 
 The disk is **ephemeral**: the initrd rekeys and reformats it on every boot.
 Under SNP or TDX, guest-memory protection hides the ephemeral key, so the host
@@ -219,8 +221,8 @@ memory. In production, attach your own block device with
 [Deploying](docs/DEPLOYING.md#storage) for the QEMU arguments).
 
 Everything else in the guest is measured and read-only or ephemeral. Only the
-general-purpose images have a persistent disk, encrypted with a tenant key but
-without integrity protection. On other images, a workload that needs durable
+general-purpose images have a persistent disk, either encrypted with a tenant
+key but without integrity protection, or plaintext. On other images, a workload that needs durable
 state must attach its own disk and bring its own encryption and integrity
 protection. See [Deploying](docs/DEPLOYING.md#persistent-data).
 

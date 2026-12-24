@@ -7,9 +7,10 @@ this directory alone is not a complete GPU image.
 
 All [general-purpose security tradeoffs](../general-purpose/README.md) apply:
 BPF, user namespaces, io_uring and bridge networking are enabled, guest root
-can install software, and persistent `user-data` is encrypted with a key the
-tenant supplies after each boot but not integrity-protected. Containers share
-the guest kernel; they are not separate confidential domains.
+can install software, and persistent `user-data` is either encrypted with a key
+the tenant supplies after each boot but not integrity-protected, or plaintext,
+which the host can read and change. Containers share the guest kernel; they are
+not separate confidential domains.
 
 ## Additional kernel interfaces
 

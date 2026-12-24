@@ -12,6 +12,33 @@ a warning.
 ## [Unreleased]
 
 ### Added
+- The general-purpose images mount a plaintext user-data disk again: an ext4
+  filesystem with label `user-data` on a whole disk, with or without the
+  serial `user-data`. `general-purpose-user-data.service` mounts it at boot,
+  and Docker, containerd and otelcol start without an unlock. The host can read and change this disk. `confos-user-data status`
+  prints `plaintext` for it, and `init`, `unlock` and `lock` refuse it. The guest
+  refuses two disks when each has the serial or the label. A guest whose
+  `pubkey` file has a `# confos-user-data-key/v1` line never mounts a plaintext
+  disk. Without that line the host chooses the kind of disk, so check the
+  status before you send a key. See
+  [Plaintext disks](docs/GENERAL-PURPOSE.md#plaintext-disks).
+  **Alters measurements** of the `general-purpose`, `general-purpose-snp`
+  and `general-purpose-gpu` images.
+- The general-purpose images can unlock the user-data disk at boot without
+  anyone logging in. A `# confos-user-data-key/v1` line in the `pubkey` file
+  names a key-release service the tenant runs, for example in front of
+  HashiCorp Vault or a cloud KMS. `general-purpose-user-data-key.service`
+  sends it a quote over a fresh RSA key, checks the answer's Ed25519
+  signature against the line's release keys, and pipes the unwrapped key
+  into `confos-user-data unlock`, or `init` when the line has
+  `"init":true`. An optional `ca` in the line names the one certificate the
+  guest trusts for the service, for a service behind a private CA. The
+  released key is 32 to 256 bytes; a disk with a longer key, up to 4096
+  bytes, still unlocks by hand only. Without the line nothing changes. It uses
+  python3 and the `openssl` CLI already in the image; no package is added. See
+  [User-data key release](docs/USER-DATA-KEY-RELEASE.md).
+  **Alters measurements** of the `general-purpose`, `general-purpose-snp`
+  and `general-purpose-gpu` images.
 - A launch-bound OCI workload may ask for the guest's Docker socket:
   `"docker": true` in the `# confos-oci-workload/v1` line mounts
   `/var/run/docker.sock` into `confos-workload` and adds the socket's group
@@ -49,18 +76,19 @@ a warning.
   0.2.17 becomes 0.2.19.
 
 ### Changed
-- The general-purpose images encrypt the persistent user-data disk with a key
-  the tenant supplies after each boot, and never mount it unencrypted. The
-  host attaches a new disk blank, with serial `user-data` on virtio-scsi or
-  virtio-blk; the guest refuses two such disks. The `user-data` filesystem
-  label is no longer used, and an existing plaintext disk reads as `foreign`
-  and is not mounted. After verifying the quote and
+- The general-purpose images can encrypt the persistent user-data disk with a
+  key the tenant supplies after each boot. The host attaches a new disk blank,
+  with serial `user-data` on virtio-scsi or virtio-blk; the guest refuses two
+  such disks. An existing plaintext disk keeps working unencrypted; see the
+  entry on plaintext disks under Added. After verifying the quote and
   SSH host keys, the tenant runs `confos-user-data init` once and
   `confos-user-data unlock` after every boot, with the key on stdin. The disk
   is LUKS2 aes-xts-plain64 without integrity protection. Until it is
   unlocked, containerd, Docker and otelcol stay down without failing the
   boot, unless an OCI workload runs: it needs no user-data disk. otelcol now
-  starts and stops with Docker.
+  starts and stops with Docker, and a lock that stops it while its container
+  is still starting leaves no failed unit. An unlock resets Docker's start
+  limit, so locking and unlocking again within a minute no longer fails Docker.
   The images now install `cryptsetup-bin`, `dmsetup` (for its udev rules)
   and `e2fsprogs`.
   See [Persistent user-data](docs/GENERAL-PURPOSE.md#persistent-user-data).

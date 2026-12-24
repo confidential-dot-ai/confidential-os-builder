@@ -7,11 +7,19 @@ if [[ -e /run/general-purpose-oci-workload/ready ]]; then
     storage='scratch storage'
 else
     device=$(findmnt -n -o SOURCE --mountpoint /var/lib/user-data || true)
-    if [[ "$device" != /dev/mapper/user-data ]]; then
-        printf 'user-data is not unlocked (%s): run confos-user-data unlock\n' "$(confos-user-data status)" >&2
-        exit 1
+    if [[ "$device" == /dev/mapper/user-data ]]; then
+        storage='encrypted user-data'
+    else
+        status=$(confos-user-data status)
+        if [[ "$status" != plaintext ]]; then
+            printf 'user-data is not unlocked (%s): run confos-user-data unlock\n' "$status" >&2
+            exit 1
+        elif [[ -z "$device" ]]; then
+            printf 'the plaintext user-data disk is not mounted: see journalctl -u general-purpose-user-data\n' >&2
+            exit 1
+        fi
+        storage='plaintext user-data, which the host can read and change'
     fi
-    storage='encrypted user-data'
 fi
 test -x /usr/bin/runc
 test -S /run/containerd/containerd.sock

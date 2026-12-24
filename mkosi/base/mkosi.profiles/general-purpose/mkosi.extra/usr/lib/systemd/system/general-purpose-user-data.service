@@ -1,0 +1,25 @@
+[Unit]
+Description=Mount a plaintext user-data disk
+Documentation=https://github.com/confidential-dot-ai/confidential-os-builder/blob/main/docs/GENERAL-PURPOSE.md#persistent-user-data
+# Early boot: docker.socket starts before basic.target and, like containerd and
+# docker.service, skips itself unless user-data is mounted. The kernel has
+# probed the disks attached at launch before it starts the initrd.
+# Only at boot, never on hotplug: a disk swapped in later would start Docker
+# after the tenant has checked `confos-user-data status`.
+DefaultDependencies=no
+After=sysinit.target
+Before=sockets.target docker.socket containerd.service docker.service shutdown.target
+Conflicts=shutdown.target
+# For a start by hand after boot, when they have already skipped themselves.
+Wants=docker.socket containerd.service docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/confos-user-data mount-plaintext
+# Two candidate disks: refused and logged, and the runtime stays down.
+SuccessExitStatus=3
+# SSH waits for this unit, so a disk that does not answer must not hold it.
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target

@@ -43,7 +43,7 @@ code, Docker layers, SSH configuration or installed packages. Guest root is
 trusted to administer those. See [the threat model](THREAT_MODEL.md).
 
 Without an encrypted scratch disk, all overlays share the initrd's 2 GiB RAM
-backing store. Use `/var/lib/user-data`, once unlocked, for large model caches,
+backing store. Use `/var/lib/user-data`, once mounted, for large model caches,
 Docker data and Python virtual environments; see
 [Persistent user-data](#persistent-user-data). Ephemeral package installs do
 not survive reboot.
@@ -114,25 +114,36 @@ For KubeVirt, attach:
   `pubkey`. Put one OpenSSH public key per line; supply customer and operator
   keys here, not in the image. The initrd binds the exact bundle into RTMR[3].
   It may also carry one workload line; see [OCI workloads](#oci-workloads).
+  It may carry one `# confos-user-data-key/v1` line, which has the guest
+  fetch its user-data key at boot; see
+  [User-data key release](USER-DATA-KEY-RELEASE.md).
   On `general-purpose-gpu` it may carry `# confos-gpu-metrics/v1`, which
   serves the GPUs' metrics on 9400 beyond loopback; see
   [GPU metrics](GPU-CC-OPERATIONS.md#6-gpu-metrics-on-port-9400-general-purpose-gpu-only).
-- Optionally, a persistent user-data disk with serial `user-data`, on
-  virtio-scsi (as Confidential Cloud attaches it) or virtio-blk. The guest
-  finds it by that serial in sysfs and refuses to use either disk if two
-  carry it. Attach a new disk as zeros: no filesystem, no label, no partition
-  table. The guest encrypts it with a key from the tenant; see
-  [Persistent user-data](#persistent-user-data). Allow at least 1 GiB: LUKS2
-  takes the first 16 MiB. Keep the size a multiple of 4 KiB. When replacing
-  the VM, reattach the same disk unchanged: never zero, repartition or
-  reformat a retained disk.
+- Optionally, one persistent user-data disk. When replacing the VM, reattach
+  the same disk unchanged: never zero, repartition or reformat a retained
+  disk. The guest follows what the disk holds:
+  - An encrypted disk has the serial `user-data`, on virtio-scsi (as
+    Confidential Cloud attaches it) or virtio-blk; the guest finds it by that
+    serial in sysfs. Attach a new disk as zeros: no filesystem, no label, no
+    partition table. The guest encrypts it with a key from the tenant; see
+    [Persistent user-data](#persistent-user-data). Allow at least 1 GiB: LUKS2
+    takes the first 16 MiB. Keep the size a multiple of 4 KiB.
+  - A plaintext disk is formatted once by the host, as ext4 with filesystem
+    label `user-data` on the whole disk, without a partition table. The serial
+    is optional. The guest mounts it at every boot, and the host can read and
+    change it; see [Plaintext disks](#plaintext-disks).
+
+  The guest uses neither disk if two carry the serial or the label.
 
 SSH listens on guest port 22; the operator supplies a Service or public port
 forward. There is no host-root handover or serial-root autologin. Host keys
 regenerate with the ephemeral `/etc` overlay at every boot; fetch them with a
 quote from the attest port and verify them again after a restart or a
-replacement. Docker's bridge MTU ships as 1420, for the tested KubeVirt
-network. At each boot `general-purpose-docker-mtu.service` lowers it, before
+replacement. sshd can accept connections before attestation-api answers, so
+retry the attest port for a few seconds after boot. Docker's bridge MTU ships as
+1420, for the tested KubeVirt network. At each boot
+`general-purpose-docker-mtu.service` lowers it, before
 Docker starts, to the smallest MTU of the guest's physical interfaces when
 that is smaller (1400 on a NIC capped there). It never raises it.
 Docker applies it to the default bridge and to networks created afterwards; it
@@ -142,18 +153,25 @@ kept on the user-data disk from an earlier boot keeps its old MTU: recreate it
 
 ## Persistent user-data
 
-The user-data disk survives reboots, and the host sees only ciphertext of
-what you write to it after `init`. Neither TDX nor SNP gives the guest a sealing key the operator
-cannot reproduce, so the key comes from the tenant, over SSH, after each boot.
-Nothing about it is on the launch disk, which the host can read.
+The user-data disk survives reboots. It is encrypted, as this section
+describes, or [plaintext](#plaintext-disks). The guest follows what the disk
+holds at each boot, so the host chooses the kind: check it before you send a
+key.
+
+With an encrypted disk, the host sees only ciphertext of
+what you write to it after `init`. Neither TDX nor SNP gives the guest a
+sealing key the operator cannot reproduce, so the key comes from the tenant
+after each boot: over SSH, or from a key-release service the tenant runs (see
+[Unattended unlock](#unattended-unlock)). The key is never on the launch
+disk, which the host can read.
 
 Until it is unlocked, or when no disk is attached, containerd, Docker and the
 metrics collector stay down, unless the guest runs an
 [OCI workload](#oci-workloads), which keeps Docker on scratch. SSH and the
-attest port do not wait for the disk, and the boot finishes without failed
+attest port do not wait for the key, and the boot finishes without failed
 units.
 
-To set up and use the disk:
+To set up and use an encrypted disk:
 
 1. Verify the guest as in
    [SSH host keys of a general-purpose guest](VERIFYING.md#ssh-host-keys-of-a-general-purpose-guest):
@@ -162,23 +180,29 @@ To set up and use the disk:
    bundle can log in as root and read the unlocked disk.
 2. Write the attested host keys to a `known_hosts` file for this guest and use
    it with `StrictHostKeyChecking=yes`.
-3. Once, format the disk with a new key. The key is the exact bytes on stdin,
-   32 to 4096 of them; keep the key file safe, as losing it loses the data:
+3. Run `confos-user-data status` over that SSH connection. If it prints
+   `plaintext`, stop: the host attached a disk it can read and change, and
+   Docker may already run from it.
+4. Once, format the disk with a new key. The key is the exact bytes on stdin,
+   32 to 4096 of them, or 32 to 256 for a disk that a
+   [key-release service](#unattended-unlock) unlocks. Keep the key file safe,
+   as losing it loses the data:
 
    ```bash
    (umask 077; openssl rand 64 > user-data.key)
    ssh -o UserKnownHostsFile=guest.known_hosts -o StrictHostKeyChecking=yes root@"$GUEST" confos-user-data init < user-data.key
    ```
 
-4. After every boot, unlock it:
+5. After every boot, unlock it:
 
    ```bash
    ssh -o UserKnownHostsFile=guest.known_hosts -o StrictHostKeyChecking=yes root@"$GUEST" confos-user-data unlock < user-data.key
    ```
 
-Every boot makes new host keys, so verify the guest again (steps 1 and 2)
-before each unlock. If SSH reports a changed host key, stop and verify; never
-accept the new key on trust.
+Every boot makes new host keys, and the host can attach another disk, so
+verify the guest and check the status again (steps 1 to 3) before each unlock.
+If SSH reports a changed host key, stop and verify; never accept the new key on
+trust.
 
 Unlocking needs the key and the LUKS2 header, which is in the first 16 MiB of
 the disk. The host can overwrite the header, and the key alone does not
@@ -191,8 +215,20 @@ cryptsetup luksHeaderBackup "$disk" --header-backup-file /run/user-data.header
 ```
 
 Copy `/run/user-data.header` off the guest, then delete it there. The copy
-opens nothing without the key. To put it back on a locked disk, copy it to
-`/run` and run the following command, then `unlock`:
+opens nothing without the key.
+
+If a disk that `init` formatted later reports `uninitialised` or `foreign`,
+its header is damaged or gone. Restore the backup and do not run `init`: it
+writes a new header and filesystem over the data, and the backup then no
+longer recovers it. A guest whose launch line has `"init":true` does the same at boot to an
+`uninitialised` disk, so remove that field once the disk is formatted; see
+[Unattended unlock](#unattended-unlock).
+
+To restore the header, stop `general-purpose-user-data-key` so that it cannot
+format the disk meanwhile. Check that `confos-user-data status` prints
+`locked`, `uninitialised` or `foreign`, copy the backup to `/run` and run the
+following command, then `unlock`. Do not restore over a `plaintext` disk: it
+is not the disk `init` formatted, or the host overwrote it.
 
 ```bash
 cryptsetup luksHeaderRestore DISK --header-backup-file /run/user-data.header
@@ -202,8 +238,9 @@ cryptsetup luksHeaderRestore DISK --header-backup-file /run/user-data.header
 change between boots, so check it first, for example by size with `lsblk`.
 
 `confos-user-data status` prints `absent`, `uninitialised`, `locked`,
-`unlocked`, `open` (mapped, not mounted) or `foreign` (neither blank nor
-LUKS2). `uninitialised` means the first 16 MiB are zeros; the command does
+`unlocked`, `open` (mapped, not mounted), `foreign` (none of the kinds the
+guest uses) or `plaintext` (see [Plaintext disks](#plaintext-disks)).
+`uninitialised` means the first 16 MiB are zeros; the command does
 not read the rest of the disk. `confos-user-data lock` stops the container runtime and closes the
 disk. With an [OCI workload](#oci-workloads), the runtime is on scratch, and
 `init`, `unlock` and `lock` leave it alone.
@@ -215,10 +252,8 @@ a header with other settings than `init` writes is refused: another cipher, a
 moved data offset or IV, another sector size, or discards. A
 wrong key fails without touching the disk: only `init` makes a filesystem, and
 `init` refuses a disk whose first 16 MiB are not zeros unless given `--wipe`.
+Even with `--wipe`, it refuses an unlocked or open disk: run `lock` first.
 
-The image never mounts an unencrypted user-data disk. A plaintext disk from an
-earlier image reads as `foreign`. Copy its data off with the earlier image
-before switching, and its Docker networks and volumes are gone with it.
 `init`, with or without `--wipe`, writes a header and a filesystem and erases
 nothing else: on a reused disk, the old data stays readable by the host until
 new writes cover it. To leave no old plaintext, start from a new disk.
@@ -230,11 +265,94 @@ Limits:
   ciphertext, without the guest noticing. Encryption does not authenticate
   what you read back, including images and programs you run from the disk. The
   host also sees which sectors are written and when.
-- No unattended restart. A rebooted guest waits for the tenant. Unlocking
-  without a person needs a tenant-run key service that verifies the guest
-  first; that is not part of this image.
+- A rebooted guest waits for the tenant, unless its `pubkey` file names a
+  key-release service; see [Unattended unlock](#unattended-unlock).
 - Guest root sees the unlocked data, as with any runtime state (see
   [the threat model](THREAT_MODEL.md)).
+
+### Plaintext disks
+
+A plaintext disk is an ext4 filesystem with label `user-data` on a whole disk,
+without a partition table, on any serial. The guest mounts it at
+`/var/lib/user-data` at every boot, before containerd, Docker and the metrics
+collector start, so they need no action from you. SSH waits up to 90 s for the
+mount. The guest does not mount a disk attached after boot: reboot, or run
+`systemctl start general-purpose-user-data`, which also starts the runtime.
+
+The host controls a plaintext disk:
+
+- The host can read and write it, Docker's state included, so the host controls
+  what Docker runs from it. Attestation does not cover its contents.
+- The host can attach a plaintext disk where you expected your encrypted one.
+  Your data stays encrypted on the encrypted disk, but the guest then runs
+  Docker from the host's disk. If you rely on the encrypted disk, run
+  `confos-user-data status` after you verify the quote and before you send a
+  key, and treat `plaintext` as a refusal.
+- That check is not proof. A container the host put on a plaintext disk can run
+  as guest root before you log in, and can then change what the command prints
+  and read a key you send. The key-release line prevents this.
+
+A `# confos-user-data-key/v1` line in the `pubkey` file (see
+[Unattended unlock](#unattended-unlock)) removes the host's choice. The
+measured line says that this guest uses an encrypted disk, so the guest never
+mounts a plaintext one: Docker stays down, `status` prints `plaintext`, and
+`general-purpose-user-data.service` logs why.
+
+`init`, `unlock` and `lock` refuse a plaintext disk, also with `--wipe`. The
+guest does not convert one kind to the other. To move to an encrypted disk,
+copy the data off, have the host attach a new blank disk instead, run `init`
+and copy the data back.
+
+Any other disk with the serial `user-data` reads as `foreign` and is not
+mounted: another filesystem, ext4 with another label, or a partition table. If
+two disks have the serial or the label, the guest mounts neither.
+`journalctl -u general-purpose-user-data` and `confos-user-data status` name
+both.
+
+### Unattended unlock
+
+To have the guest unlock the disk at boot by itself, run a key-release
+service next to your HashiCorp Vault, cloud KMS or other key store, and add
+one line to the `pubkey` file:
+
+```text
+# confos-user-data-key/v1 {"url":"https://keys.example.com/v1/release","key":"prod-db","releaseKeys":["<base64>"],"init":true}
+```
+
+`general-purpose-user-data-key` then sends a quote to the service, which
+checks the image and the launch binding of the `pubkey` file and answers
+with the key wrapped to a key only this guest holds and signed by a release
+key the line names. The guest pipes the key into `confos-user-data unlock`,
+or `init` for a blank disk when the line has `"init":true`. It retries while
+the service is down or refuses, and a manual unlock over SSH keeps working.
+It sends CPU evidence only, also on `general-purpose-gpu`.
+
+Use `"init":true` only for the first launch with a new disk. A retained disk
+whose first 16 MiB the host zeroed also reads as blank, and the guest would
+format it before you can restore the
+[header backup](#persistent-user-data). Once the disk is formatted, remove
+the field from the `pubkey` file, replace the service's copy of the file, and
+launch the next guest with the new file.
+
+The service can release only a key of 32 to 256 bytes. A disk formatted with
+a longer key still unlocks by hand, but not unattended. To switch such a disk
+to key release:
+
+1. Unlock the disk and copy its data off.
+2. Run `confos-user-data lock`.
+3. Run `confos-user-data init --wipe` with a key of 32 to 256 bytes.
+4. Copy the data back.
+
+If the service's certificate does not chain to a public CA, put your CA
+certificate in the line as `ca`, the base64 of its DER form; the guest then
+trusts only that certificate for the service:
+
+```text
+# confos-user-data-key/v1 {"url":"https://keys.internal.example:8443/v1/release","key":"prod-db","releaseKeys":["<base64>"],"ca":"<base64 DER certificate>"}
+```
+
+[User-data key release](USER-DATA-KEY-RELEASE.md) defines the line and the
+exchange, and what the service must check.
 
 ## OCI workloads
 
@@ -282,7 +400,9 @@ but that path is a directory of the `/var` overlay, itself in
 memory, where a nested runtime's overlays cannot be mounted. A guest that
 runs large images, ones that rely on setuid programs, or a container runtime
 inside a container needs the scratch disk. In this mode the runtime starts
-without the user-data disk, which may be absent or locked.
+without the user-data disk, which may be absent or locked. A
+[plaintext disk](#plaintext-disks) is still mounted at `/var/lib/user-data`,
+for your own files: Docker and containerd do not use it.
 
 Both daemons require that step, also after an unlock. When it fails (the
 mount, the bind of the data root, which leaves both configurations untouched, or a containerd
@@ -301,10 +421,10 @@ filesystem lives on the user-data disk.
 
 **What the quote proves.** The initrd binds the exact bytes of `pubkey`, the
 workload line included, into RTMR[3] on TDX and checks them against HOSTDATA
-on SNP. A verifier that recomputes the launch binding from the SSH keys and
-the workload line it expects has checked which image the guest was told to
-run, by digest. As with any general-purpose guest, attestation covers the
-launch, not what a logged-in root does afterwards.
+on SNP. A verifier that recomputes the launch binding from the exact file it
+expects, any key-release or metrics line included, has checked which image the
+guest was told to run, by digest. As with any general-purpose guest,
+attestation covers the launch, not what a logged-in root does afterwards.
 
 The line is on a host-visible disk: never put a secret in `env`. Images are
 pulled anonymously, so private registries need credentials delivered some
@@ -312,8 +432,8 @@ other way (for example over attested SSH).
 
 ## Acceptance checks
 
-After launch, run `confos-user-data init` on a new disk or `unlock` on a retained
-one. Then, from a root SSH session:
+After launch, run `confos-user-data init` on a new encrypted disk or `unlock` on
+a retained one. A plaintext disk needs neither. Then, from a root SSH session:
 
 ```bash
 confos-user-data status
@@ -341,7 +461,7 @@ manifest: launch measurements, TCB status, GPU policy and operator-key binding.
 Test a digest-pinned GPU container through CDI, Docker bridge DNS/HTTPS, a
 package install and small Git/PyPI downloads. Reprovision with the retained
 data disk, unlock it and repeat; check that a wrong key fails and leaves it
-`locked`. CI tests configuration and mocked GPU counts; it does not
+`locked`. Also boot with a plaintext disk and check that Docker runs from it. CI tests configuration and mocked GPU counts; it does not
 replace 2-GPU and 8-GPU hardware acceptance runs.
 
 For a release that carries the `docker` field of [OCI workloads](#oci-workloads),
