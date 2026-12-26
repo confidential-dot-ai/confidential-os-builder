@@ -26,7 +26,7 @@ cd "$DIR"
 # the pinned libnvat installed (tdx-checkpoints/026):
 #   NVAT_USE_SYSTEM_LIB=1 cargo build -p attestation-api --release --features nvidia-gpu-attest
 ATTEST_GPU_BIN="${ATTEST_GPU_BIN:-../attestation-rs/target/release/attestation-api}"
-LIBNVAT="${LIBNVAT:-/usr/lib/x86_64-linux-gnu/libnvat.so.1.2.0}"
+LIBNVAT="${LIBNVAT:-/usr/lib/x86_64-linux-gnu/libnvat.so.2.1.0}"
 STAGE="mkosi/base/mkosi.local/mkosi.extra"
 
 die() { printf 'confos-fetch-attest-gpu: %s\n' "$*" >&2; exit 1; }
@@ -43,10 +43,12 @@ echo "staging attestation-api (gpu) binary"
 install -m0755 "$ATTEST_GPU_BIN" "$STAGE/usr/local/bin/attestation-api"
 
 echo "staging libnvat + soname symlinks"
-soname="$(basename "$LIBNVAT")"                 # libnvat.so.1.2.0
-install -m0755 "$LIBNVAT" "$LIBDIR/$soname"
-ln -sf "$soname" "$LIBDIR/libnvat.so.1"
-ln -sf "libnvat.so.1" "$LIBDIR/libnvat.so"
+file="$(basename "$LIBNVAT")"                   # libnvat.so.2.1.0
+version="${file#libnvat.so.}"
+soname="libnvat.so.${version%%.*}"              # libnvat.so.2
+install -m0755 "$LIBNVAT" "$LIBDIR/$file"
+ln -sf "$file" "$LIBDIR/$soname"
+ln -sf "$soname" "$LIBDIR/libnvat.so"
 
 # Bundle libnvat's deps that the confos base doesn't ship at a matching soname:
 # libicu*.so.NN (versioned major differs across distros) and libxml2.so.2

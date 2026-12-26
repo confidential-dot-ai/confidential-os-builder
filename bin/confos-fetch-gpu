@@ -24,17 +24,17 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$DIR"
 source bin/lib/gpu-module-cache.sh
 
-# --- Pinned inputs (version-locked to the working B200 CC guest: 595.71.05) ---
-# open-gpu-kernel-modules tag 595.71.05 == commit 095de56d. The "open" modules
+# --- Pinned inputs (version-locked to the B200/B300 CC guest: 595.112.13) ---
+# open-gpu-kernel-modules tag 595.112.13 == commit 8c8e0a62. The "open" modules
 # are mandatory for Blackwell + confidential compute.
-readonly NV_VERSION="595.71.05"
+readonly NV_VERSION="595.112.13"
 readonly OGKM_TARBALL="https://github.com/NVIDIA/open-gpu-kernel-modules/archive/refs/tags/${NV_VERSION}.tar.gz"
 readonly RUN_INSTALLER="https://us.download.nvidia.com/tesla/${NV_VERSION}/NVIDIA-Linux-x86_64-${NV_VERSION}.run"
 
 # sha256 pins. FILL THESE at Stage 2 (compute once, commit). The script REFUSES
 # to run against the sentinel so an unverified download can never slip through.
-readonly OGKM_SHA256="cb26114c97ef2568377a7eb55ef97e559c42f1b686238b4d09d7a6fabd0cad50"
-readonly RUN_SHA256="36203b8960b7e49c8a42f6ba1f5863cde34a05e93d2b24b798af06dd846f6b82"
+readonly OGKM_SHA256="fa1adc3bd2ffec9d543de4d32123e59bd4a57b3d9363cefa0f382dbc33e5d8e6"
+readonly RUN_SHA256="786bdedcb2fee53dcac627cdbdee9a25fcac50c7ac7c660b2398334c25cc833f"
 
 # nvidia-container-toolkit-base: nvidia-ctk (CDI spec generation at boot) +
 # nvidia-cdi-hook (referenced by the generated spec). CDI-only GPU-pod path —
@@ -242,7 +242,7 @@ stage_lib() { # soname
   f="$(find "$RUN_SRC" -maxdepth 1 -name "${so}.${NV_VERSION}" -print -quit)"
   [[ -n "$f" ]] || die "userspace lib ${so}.${NV_VERSION} not found in .run"
   install -D -m0755 "$f" "$STAGE/usr/lib/x86_64-linux-gnu/${so}.${NV_VERSION}"
-  # versioned + bare symlinks (e.g. libnvidia-ml.so.1 -> .so.595.71.05)
+  # versioned + bare symlinks (e.g. libnvidia-ml.so.1 -> .so.595.112.13)
   ln -sf "${so}.${NV_VERSION}" "$STAGE/usr/lib/x86_64-linux-gnu/${so}.1"
   ln -sf "${so}.1"             "$STAGE/usr/lib/x86_64-linux-gnu/${so}"
 }

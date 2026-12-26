@@ -76,6 +76,14 @@ a warning.
   0.2.17 becomes 0.2.19.
 
 ### Changed
+- The `gpu` profile ships NVIDIA open driver `595.112.13` (was `595.71.05`):
+  kernel modules, userspace libraries and GSP firmware. It fixes GSP-RM heap
+  exhaustion that made Blackwell GPUs unusable after days of NVML polling.
+  The `attest-gpu` runtime moves to NVIDIA attestation SDK 2026.11.23
+  (`libnvat.so.2.1.0`), which this driver needs; libnvat no longer links
+  libxml2 or ICU, so they are no longer bundled.
+  **Alters measurements** of every image built with the `gpu` or
+  `attest-gpu` profile, including `general-purpose-gpu`.
 - The general-purpose images can encrypt the persistent user-data disk with a
   key the tenant supplies after each boot. The host attaches a new disk blank,
   with serial `user-data` on virtio-scsi or virtio-blk; the guest refuses two

@@ -148,7 +148,7 @@ cuda_release=$CUDA_VERSION
 cuda_component_version=13.2.86
 nccl=$NCCL_VERSION
 nccl_tests_commit=$TESTS_COMMIT
-nvidia_driver=595.71.05
+nvidia_driver=595.112.13
 dcgm_exporter=$DCGM_EXPORTER_VERSION
 dcgm=$DCGM_VERSION
 EOF
