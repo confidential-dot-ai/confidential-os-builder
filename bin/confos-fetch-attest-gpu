@@ -33,8 +33,14 @@ die() { printf 'confos-fetch-attest-gpu: %s\n' "$*" >&2; exit 1; }
 
 [[ -f "$ATTEST_GPU_BIN" ]] || die "attestation-api-gpu binary not found at $ATTEST_GPU_BIN (set ATTEST_GPU_BIN)."
 [[ -f "$LIBNVAT" ]] || die "libnvat not found at $LIBNVAT (set LIBNVAT; build per tdx-checkpoints/026)."
-# Sanity: the binary must actually be the GPU-collector build.
+LIBNVAT="$(readlink -f "$LIBNVAT")"
+file="$(basename "$LIBNVAT")"                   # libnvat.so.2.1.0
+[[ "$file" =~ ^libnvat\.so\.([0-9]+)\.[0-9.]+$ ]] || die "$LIBNVAT is not a versioned libnvat.so.<major>.<minor> file."
+soname="libnvat.so.${BASH_REMATCH[1]}"          # libnvat.so.2
+# Sanity: the binary must be the GPU-collector build, linked against this libnvat's soname.
 ldd "$ATTEST_GPU_BIN" 2>/dev/null | grep -q libnvat || die "$ATTEST_GPU_BIN does not link libnvat — is it the --features nvidia-gpu-attest build?"
+ldd "$ATTEST_GPU_BIN" 2>/dev/null | grep -qF "$soname => /" ||
+  die "$ATTEST_GPU_BIN does not load $soname — rebuild it against $LIBNVAT."
 
 LIBDIR="$STAGE/usr/lib/x86_64-linux-gnu"
 mkdir -p "$STAGE/usr/local/bin" "$LIBDIR"
@@ -43,9 +49,6 @@ echo "staging attestation-api (gpu) binary"
 install -m0755 "$ATTEST_GPU_BIN" "$STAGE/usr/local/bin/attestation-api"
 
 echo "staging libnvat + soname symlinks"
-file="$(basename "$LIBNVAT")"                   # libnvat.so.2.1.0
-version="${file#libnvat.so.}"
-soname="libnvat.so.${version%%.*}"              # libnvat.so.2
 install -m0755 "$LIBNVAT" "$LIBDIR/$file"
 ln -sf "$file" "$LIBDIR/$soname"
 ln -sf "$soname" "$LIBDIR/libnvat.so"
@@ -60,7 +63,8 @@ ln -sf "$soname" "$LIBDIR/libnvat.so"
 # the binary then fails to load at boot, taking CPU attestation down with
 # it. Fail here instead. Point LD_LIBRARY_PATH at copies of the exact
 # sonames libnvat wants (e.g. libicu*.so.74, libxml2.so.2 from a 24.04 tree)
-# when the host ships another major.
+# when the host ships another major. libnvat 2.x links neither (the SDK builds
+# libxml2 in statically), so with it this step bundles nothing.
 echo "bundling libnvat's versioned deps (ICU + libxml2)"
 missing=$(ldd "$LIBNVAT" 2>/dev/null | awk '/libicu|libxml2/ && /not found/{print $1}')
 [[ -z "$missing" ]] || die "libnvat's deps do not resolve on this host: $(echo $missing) — install matching versions or set LD_LIBRARY_PATH to copies of them."

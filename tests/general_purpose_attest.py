@@ -215,7 +215,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_baked_configs_pass_the_pinned_attestation_api_checks(self):
         # Config::load and Config::validate in attestation-rs v0.7.0, the `attest` pin.
-        # `attest-gpu` pins an older build, so its config gets none of what v0.7.0 added.
+        # `attest-gpu` keeps its config to the fields every build it has pinned accepts.
         added = {
             "server": {"socket_mode", "socket_group", "max_connections"},
             "attestation": {"allow_legacy_params"},
