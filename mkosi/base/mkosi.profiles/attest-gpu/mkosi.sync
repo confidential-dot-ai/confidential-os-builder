@@ -6,7 +6,7 @@
 # GPU-capable attestation-api binary AND NVIDIA's libnvat.so collector.
 #
 # The runtime artifact contains the GPU-enabled attestation-api binary and the
-# exact libnvat/ICU ABI closure it was validated with. Always pull by digest:
+# exact libnvat it was validated with. Always pull by digest:
 # changing it changes the measured guest root and requires runtime validation.
 
 set -euo pipefail

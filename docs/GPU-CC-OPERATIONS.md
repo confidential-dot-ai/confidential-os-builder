@@ -188,6 +188,6 @@ teardown. Aperture is NOT the limiter at 8 — KubeVirt's virt-launcher maps 8×
 - [x] Multi-GPU BAR window — in the image (DSDT), no per-launch tuning ≤4 GPU.
 - [x] vsock — `autoattachVSOCK` (confai) + `VSOCK` gate (KubeVirt CR).
 - [x] 8-GPU FLR ordering + session retention — fixed (FLR-before-modprobe + wait-for-all-bound); all 8 attest.
-- [ ] Publish `attestation-api-gpu` (Dockerfile.gpu) + pin its digest in
-      `attest-gpu/mkosi.sync` (currently pre-staged via `confos-fetch-attest-gpu`).
+- [x] Publish `attestation-api-gpu` + pin its digest in `attest-gpu/mkosi.sync`
+      (`confos-fetch-attest-gpu` stays as the optional local pre-stage path).
 - [ ] Guest time source (NTP or host-time) so in-guest `/verify` isn't skewed.

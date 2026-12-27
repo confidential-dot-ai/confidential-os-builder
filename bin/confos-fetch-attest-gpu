@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # confos-fetch-attest-gpu — stage the GPU-capable attestation-api binary +
-# NVIDIA libnvat (and libnvat's versioned ICU deps) into mkosi.local for the
-# `attest-gpu` profile, WITHOUT going through GHCR.
+# NVIDIA libnvat (and any versioned ICU/libxml2 it links) into mkosi.local for
+# the `attest-gpu` profile, WITHOUT going through GHCR.
 #
 # This is the local/dev path used to validate the attest-gpu profile before the
 # attestation-rs `-gpu` OCI image is published. The production path is the
@@ -11,7 +11,8 @@
 # gpu --profile attest-gpu` (build.rs wipes mkosi.local on exit, so all staging
 # must precede one build).
 #
-# Why we bundle libnvat's ICU: libnvat dynamically links a *versioned* libicu
+# libnvat 2.x links neither ICU nor libxml2, so nothing is bundled for it.
+# Why an older libnvat needed its ICU bundled: it dynamically linked a *versioned* libicu
 # soname (e.g. libicuuc.so.74) fixed at ITS build time. confos's guest base may
 # ship a different ICU major (resolute → 76). Bundling the exact libicu*.so.NN
 # libnvat needs lets it load regardless of the base's ICU; the sonames differ so
@@ -65,7 +66,7 @@ ln -sf "$soname" "$LIBDIR/libnvat.so"
 # sonames libnvat wants (e.g. libicu*.so.74, libxml2.so.2 from a 24.04 tree)
 # when the host ships another major. libnvat 2.x links neither (the SDK builds
 # libxml2 in statically), so with it this step bundles nothing.
-echo "bundling libnvat's versioned deps (ICU + libxml2)"
+echo "bundling libnvat's versioned deps (ICU + libxml2), if it links any"
 missing=$(ldd "$LIBNVAT" 2>/dev/null | awk '/libicu|libxml2/ && /not found/{print $1}')
 [[ -z "$missing" ]] || die "libnvat's deps do not resolve on this host: $(echo $missing) — install matching versions or set LD_LIBRARY_PATH to copies of them."
 for lib in $(ldd "$LIBNVAT" 2>/dev/null | awk '/libicu|libxml2/{print $3}'); do
