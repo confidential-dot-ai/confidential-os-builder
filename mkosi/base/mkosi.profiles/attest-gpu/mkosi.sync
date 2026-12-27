@@ -27,7 +27,10 @@ fi
 # launch measurement of every --profile attest-gpu build. This digest names an
 # image manifest; one that names an OCI index needs the unwrap step in the
 # `attest` profile's sync first.
-IMAGE="ghcr.io/confidential-dot-ai/attestation-api-gpu@sha256:5d783c42b364f45cace4ed7160e29b74fe98789a6014c34c7305bb91c2e494e8"
+# 2.0.0: attestation-api from attestation-rs v0.12.0 (fd4ae91), built with
+# --features nvidia-gpu-attest and rustc 1.98.0 on Ubuntu 24.04 against
+# ghcr.io/confidential-dot-ai/libnvat@sha256:0dc00170 (NVIDIA SDK 2026.11.23).
+IMAGE="ghcr.io/confidential-dot-ai/attestation-api-gpu@sha256:d9148f6066bdd5193c025264d3753765f72c43f26339f528b2bfd311d04105f7"
 ORAS_AUTH=()
 if [ -f "$SRCDIR/mkosi.local/oras-auth.json" ]; then
     ORAS_AUTH=(--registry-config "$SRCDIR/mkosi.local/oras-auth.json")
