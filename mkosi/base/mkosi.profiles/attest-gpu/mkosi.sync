@@ -6,7 +6,7 @@
 # GPU-capable attestation-api binary AND NVIDIA's libnvat.so collector.
 #
 # The runtime artifact contains the GPU-enabled attestation-api binary and the
-# exact libnvat/ICU ABI closure it was validated with. Always pull by digest:
+# exact libnvat it was validated with. Always pull by digest:
 # changing it changes the measured guest root and requires runtime validation.
 
 set -euo pipefail
@@ -27,7 +27,10 @@ fi
 # launch measurement of every --profile attest-gpu build. This digest names an
 # image manifest; one that names an OCI index needs the unwrap step in the
 # `attest` profile's sync first.
-IMAGE="ghcr.io/confidential-dot-ai/attestation-api-gpu@sha256:375136d59811b8d48dfbaa4e4f1ccd16c4a043c1051c4b881c8d0575236e5097"
+# 2.0.0: attestation-api from attestation-rs v0.12.0 (fd4ae91), built with
+# --features nvidia-gpu-attest and rustc 1.98.0 on Ubuntu 24.04 against
+# ghcr.io/confidential-dot-ai/libnvat@sha256:0dc00170 (NVIDIA SDK 2026.11.23).
+IMAGE="ghcr.io/confidential-dot-ai/attestation-api-gpu@sha256:d9148f6066bdd5193c025264d3753765f72c43f26339f528b2bfd311d04105f7"
 ORAS_AUTH=()
 if [ -f "$SRCDIR/mkosi.local/oras-auth.json" ]; then
     ORAS_AUTH=(--registry-config "$SRCDIR/mkosi.local/oras-auth.json")
@@ -56,7 +59,7 @@ install -D -m0755 "$BIN" "$STAGE_DIR/usr/local/bin/attestation-api"
 
 # The runtime artifact is a deliberately minimal usr/ tree containing libnvat
 # and its versioned ABI dependencies. Preserve its symlinks and exact layout.
-NVAT="$(find "$EXTRACT" -name 'libnvat.so.1.2.0' -print -quit)"
+NVAT="$(find "$EXTRACT" -name 'libnvat.so.2.1.0' -print -quit)"
 [ -n "$NVAT" ] || { echo "attest-gpu: libnvat.so not found in image" >&2; exit 1; }
 cp -a "$EXTRACT/usr/." "$STAGE_DIR/usr/"
 

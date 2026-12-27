@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # confos-fetch-attest-gpu — stage the GPU-capable attestation-api binary +
-# NVIDIA libnvat (and libnvat's versioned ICU deps) into mkosi.local for the
-# `attest-gpu` profile, WITHOUT going through GHCR.
+# NVIDIA libnvat (and any versioned ICU/libxml2 it links) into mkosi.local for
+# the `attest-gpu` profile, WITHOUT going through GHCR.
 #
 # This is the local/dev path used to validate the attest-gpu profile before the
 # attestation-rs `-gpu` OCI image is published. The production path is the
@@ -11,7 +11,8 @@
 # gpu --profile attest-gpu` (build.rs wipes mkosi.local on exit, so all staging
 # must precede one build).
 #
-# Why we bundle libnvat's ICU: libnvat dynamically links a *versioned* libicu
+# libnvat 2.x links neither ICU nor libxml2, so nothing is bundled for it.
+# Why an older libnvat needed its ICU bundled: it dynamically linked a *versioned* libicu
 # soname (e.g. libicuuc.so.74) fixed at ITS build time. confos's guest base may
 # ship a different ICU major (resolute → 76). Bundling the exact libicu*.so.NN
 # libnvat needs lets it load regardless of the base's ICU; the sonames differ so
@@ -26,15 +27,21 @@ cd "$DIR"
 # the pinned libnvat installed (tdx-checkpoints/026):
 #   NVAT_USE_SYSTEM_LIB=1 cargo build -p attestation-api --release --features nvidia-gpu-attest
 ATTEST_GPU_BIN="${ATTEST_GPU_BIN:-../attestation-rs/target/release/attestation-api}"
-LIBNVAT="${LIBNVAT:-/usr/lib/x86_64-linux-gnu/libnvat.so.1.2.0}"
+LIBNVAT="${LIBNVAT:-/usr/lib/x86_64-linux-gnu/libnvat.so.2.1.0}"
 STAGE="mkosi/base/mkosi.local/mkosi.extra"
 
 die() { printf 'confos-fetch-attest-gpu: %s\n' "$*" >&2; exit 1; }
 
 [[ -f "$ATTEST_GPU_BIN" ]] || die "attestation-api-gpu binary not found at $ATTEST_GPU_BIN (set ATTEST_GPU_BIN)."
 [[ -f "$LIBNVAT" ]] || die "libnvat not found at $LIBNVAT (set LIBNVAT; build per tdx-checkpoints/026)."
-# Sanity: the binary must actually be the GPU-collector build.
+LIBNVAT="$(readlink -f "$LIBNVAT")"
+file="$(basename "$LIBNVAT")"                   # libnvat.so.2.1.0
+[[ "$file" =~ ^libnvat\.so\.([0-9]+)\.[0-9.]+$ ]] || die "$LIBNVAT is not a versioned libnvat.so.<major>.<minor> file."
+soname="libnvat.so.${BASH_REMATCH[1]}"          # libnvat.so.2
+# Sanity: the binary must be the GPU-collector build, linked against this libnvat's soname.
 ldd "$ATTEST_GPU_BIN" 2>/dev/null | grep -q libnvat || die "$ATTEST_GPU_BIN does not link libnvat — is it the --features nvidia-gpu-attest build?"
+ldd "$ATTEST_GPU_BIN" 2>/dev/null | grep -qF "$soname => /" ||
+  die "$ATTEST_GPU_BIN does not load $soname — rebuild it against $LIBNVAT."
 
 LIBDIR="$STAGE/usr/lib/x86_64-linux-gnu"
 mkdir -p "$STAGE/usr/local/bin" "$LIBDIR"
@@ -43,10 +50,9 @@ echo "staging attestation-api (gpu) binary"
 install -m0755 "$ATTEST_GPU_BIN" "$STAGE/usr/local/bin/attestation-api"
 
 echo "staging libnvat + soname symlinks"
-soname="$(basename "$LIBNVAT")"                 # libnvat.so.1.2.0
-install -m0755 "$LIBNVAT" "$LIBDIR/$soname"
-ln -sf "$soname" "$LIBDIR/libnvat.so.1"
-ln -sf "libnvat.so.1" "$LIBDIR/libnvat.so"
+install -m0755 "$LIBNVAT" "$LIBDIR/$file"
+ln -sf "$file" "$LIBDIR/$soname"
+ln -sf "$soname" "$LIBDIR/libnvat.so"
 
 # Bundle libnvat's deps that the confos base doesn't ship at a matching soname:
 # libicu*.so.NN (versioned major differs across distros) and libxml2.so.2
@@ -58,8 +64,9 @@ ln -sf "libnvat.so.1" "$LIBDIR/libnvat.so"
 # the binary then fails to load at boot, taking CPU attestation down with
 # it. Fail here instead. Point LD_LIBRARY_PATH at copies of the exact
 # sonames libnvat wants (e.g. libicu*.so.74, libxml2.so.2 from a 24.04 tree)
-# when the host ships another major.
-echo "bundling libnvat's versioned deps (ICU + libxml2)"
+# when the host ships another major. libnvat 2.x links neither (the SDK builds
+# libxml2 in statically), so with it this step bundles nothing.
+echo "bundling libnvat's versioned deps (ICU + libxml2), if it links any"
 missing=$(ldd "$LIBNVAT" 2>/dev/null | awk '/libicu|libxml2/ && /not found/{print $1}')
 [[ -z "$missing" ]] || die "libnvat's deps do not resolve on this host: $(echo $missing) — install matching versions or set LD_LIBRARY_PATH to copies of them."
 for lib in $(ldd "$LIBNVAT" 2>/dev/null | awk '/libicu|libxml2/{print $3}'); do
