@@ -50,6 +50,10 @@ a warning.
   `general-purpose-gpu` images.
 
 ### Fixed
+- The `attest-gpu` profile pins `attestation-api-gpu` 2.0.1 (attestation-rs
+  v0.12.1). It fixes GPU attestation for driver 595.112.13: GPU evidence goes
+  to NRAS's v4 endpoint, which accepts it, instead of v3, which refuses it.
+  **Alters measurements** of every image built with the `attest-gpu` profile.
 - Docker's bridge MTU fits the guest's network: `general-purpose-docker-mtu.service`
   lowers the shipped 1420 in `/etc/docker/daemon.json` to the smallest MTU of
   the guest's physical interfaces when that is smaller, before Docker starts.
