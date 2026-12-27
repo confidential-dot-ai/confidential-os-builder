@@ -80,6 +80,9 @@ a warning.
   0.2.17 becomes 0.2.19.
 
 ### Changed
+- The kernel supports up to 512 CPUs (`CONFIG_NR_CPUS=512`, was the x86_64
+  default of 64), so a VM with more than 64 vCPUs uses all of them.
+  **Alters measurements** of every image.
 - The `gpu` profile ships NVIDIA open driver `595.112.13` (was `595.71.05`):
   kernel modules, userspace libraries and GSP firmware. It fixes GSP-RM heap
   exhaustion that made Blackwell GPUs unusable after days of NVML polling.
