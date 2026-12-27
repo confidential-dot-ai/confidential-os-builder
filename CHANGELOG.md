@@ -11,6 +11,10 @@ a warning.
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-27
+
+Driver 595.112.13 for GPU images (fixes GSP-RM heap exhaustion that left B200/B300 GPUs unusable after days of NVML polling), with the NVIDIA attestation SDK 2026.11.23 runtime (attestation-api-gpu 2.0.1, NRAS v4). Also the general-purpose user-data disk encryption, key release and plaintext-disk support since v0.9.0. Alters measurements of every image; see the entries below.
+
 ### Added
 - The general-purpose images mount a plaintext user-data disk again: an ext4
   filesystem with label `user-data` on a whole disk, with or without the
@@ -732,7 +736,8 @@ Initial public release.
 - `steep push` / `steep pull` (OCI via oras)
 - CI publishes base image as `ghcr.io/confidential-dot-ai/steep:base`
 
-[Unreleased]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/confidential-dot-ai/confidential-os-builder/compare/v0.6.0...v0.7.0
