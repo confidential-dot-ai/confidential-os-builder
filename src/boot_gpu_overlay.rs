@@ -429,4 +429,155 @@ mod tests {
         );
         Ok(())
     }
+
+    fn host_sign_file() -> Result<PathBuf> {
+        if let Some(path) = std::env::var_os("CONFOS_TEST_SIGN_FILE") {
+            return Ok(PathBuf::from(path));
+        }
+        let mut headers: Vec<_> = fs_err::read_dir("/usr/src")?
+            .map(|e| Ok(e?.path()))
+            .collect::<Result<_>>()?;
+        headers.sort();
+        let mut found = headers.iter().rev().map(|h| h.join("scripts/sign-file"));
+        let found = found.find(|p| p.is_file());
+        found.context("no sign-file: set CONFOS_TEST_SIGN_FILE or install linux headers")
+    }
+
+    fn cpio_listing(archive: &Path) -> Result<Vec<String>> {
+        let output = Command::new("cpio")
+            .args(["-itv", "--numeric-uid-gid", "--quiet"])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .stdin(fs_err::File::open(archive)?.into_parts().0)
+            .output()?;
+        ensure!(output.status.success(), "cpio -t failed");
+        let text = String::from_utf8(output.stdout)?;
+        Ok(text.lines().map(str::to_owned).collect())
+    }
+
+    fn extract(archive: &Path, into: &Path) -> Result<()> {
+        fs_err::create_dir(into)?;
+        let status = Command::new("cpio")
+            .args(["-id", "--quiet"])
+            .current_dir(into)
+            .stdin(fs_err::File::open(archive)?.into_parts().0)
+            .status()?;
+        ensure!(status.success(), "cpio -i failed");
+        Ok(())
+    }
+
+    fn split_signature(module: &[u8]) -> (&[u8], &[u8]) {
+        let trailer = module.len() - SIGNATURE_MAGIC.len();
+        let length = u32::from_be_bytes(module[trailer - 4..trailer].try_into().unwrap()) as usize;
+        let signature = trailer - 12 - length;
+        (&module[..signature], &module[signature..trailer - 12])
+    }
+
+    fn signature_verifies(dir: &Path, module: &[u8], cert: &Path) -> Result<bool> {
+        let (content, signature) = split_signature(module);
+        fs_err::write(dir.join("content"), content)?;
+        fs_err::write(dir.join("signature.der"), signature)?;
+        let status = Command::new("openssl")
+            .args(["cms", "-verify", "-binary", "-noverify", "-inform", "DER"])
+            .arg("-in")
+            .arg(dir.join("signature.der"))
+            .arg("-content")
+            .arg(dir.join("content"))
+            .arg("-certfile")
+            .arg(cert)
+            .args(["-out", "/dev/null"])
+            .stderr(Stdio::null())
+            .status()?;
+        let mut print = Command::new("openssl");
+        print.args(["cms", "-cmsout", "-print", "-inform", "DER", "-in"]);
+        let printed = print.arg(dir.join("signature.der")).output()?.stdout;
+        Ok(status.success() && String::from_utf8_lossy(&printed).contains("sha512"))
+    }
+
+    fn check_listing(archive: &Path) -> Result<()> {
+        let listing = cpio_listing(archive)?;
+        let names: Vec<_> = listing
+            .iter()
+            .filter_map(|l| l.split(' ').next_back())
+            .collect();
+        let (firmware, extra) = (
+            "confai-gpu/firmware/nvidia/595.112.13",
+            "confai-gpu/modules/6.18.0/extra",
+        );
+        #[rustfmt::skip]
+        let expected = ["confai-gpu", "confai-gpu/firmware", "confai-gpu/firmware/nvidia", firmware,
+            &format!("{firmware}/gsp_ga10x.bin"), &format!("{firmware}/gsp_tu10x.bin"),
+            "confai-gpu/modules", "confai-gpu/modules/6.18.0", extra,
+            &format!("{extra}/nvidia-uvm.ko"), &format!("{extra}/nvidia.ko")];
+        assert_eq!(names, expected);
+        for line in &listing {
+            let mode_ok = line.starts_with("drwxr-xr-x ") || line.starts_with("-rw-r--r-- ");
+            let root_epoch = line.contains(" 0        0 ") && line.contains(" Jan  1  1970 ");
+            assert!(mode_ok && root_epoch, "{line}");
+        }
+        Ok(())
+    }
+
+    fn check_modules(fixture: &Fixture, tree: &Path, cert: &Path) -> Result<()> {
+        for name in MODULES {
+            let signed = fs_err::read(tree.join("confai-gpu/modules/6.18.0/extra").join(name))?;
+            let unsigned = fs_err::read(fixture.path("modules").join(name))?;
+            assert!(signed.ends_with(SIGNATURE_MAGIC) && split_signature(&signed).0 == unsigned);
+            let mut tampered = signed.clone();
+            tampered[0] ^= 1;
+            let dir = fixture.dir.path();
+            assert!(signature_verifies(dir, &signed, cert)?, "{name}");
+            assert!(!signature_verifies(dir, &tampered, cert)?, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a kernel sign-file (CONFOS_TEST_SIGN_FILE or linux headers), openssl and cpio"]
+    fn signs_and_packs_a_reproducible_overlay() -> Result<()> {
+        let fixture = Fixture::new(&host_sign_file()?)?;
+        run(&fixture.args("first.cpio"))?;
+        run(&fixture.args("second.cpio"))?;
+        let first = fs_err::read(fixture.path("out/first.cpio"))?;
+        assert!(first == fs_err::read(fixture.path("out/second.cpio"))?);
+        check_listing(&fixture.path("out/first.cpio"))?;
+        extract(&fixture.path("out/first.cpio"), &fixture.path("tree"))?;
+        check_modules(&fixture, &fixture.path("tree"), &fixture.path("signer.crt"))?;
+        for name in ["gsp_ga10x.bin", "gsp_tu10x.bin"] {
+            let packed = fixture
+                .path("tree/confai-gpu/firmware/nvidia/595.112.13")
+                .join(name);
+            assert!(fs_err::read(packed)? == fs_err::read(fixture.path("firmware").join(name))?);
+        }
+        assert!(first.starts_with(b"070701"), "uncompressed newc");
+        let (private, body) = private_key_samples(&fixture.path("signer.key"))?;
+        assert!(!first.windows(private.len()).any(|w| w == private));
+        let text = String::from_utf8_lossy(&first);
+        let pem_line = |c: &[u8]| text.contains(std::str::from_utf8(c).unwrap());
+        assert!(!body.as_bytes().chunks(64).any(pem_line));
+        assert_eq!(fs_err::read_dir(fixture.path("out"))?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a kernel sign-file (CONFOS_TEST_SIGN_FILE or linux headers), openssl and cpio"]
+    fn another_key_gives_other_module_bytes() -> Result<()> {
+        let fixture = Fixture::new(&host_sign_file()?)?;
+        run(&fixture.args("first.cpio"))?;
+        openssl_keypair(fixture.dir.path(), "other")?;
+        fixture.write_manifest(
+            "6.18.0",
+            &confos::manifest::sha256_file(&fixture.path("other.crt"))?,
+        )?;
+        let mut args = fixture.args("other.cpio");
+        args.signing_cert = fixture.path("other.crt");
+        args.signing_key = fixture.path("other.key");
+        run(&args)?;
+        extract(&fixture.path("out/first.cpio"), &fixture.path("first"))?;
+        extract(&fixture.path("out/other.cpio"), &fixture.path("other"))?;
+        let nvidia = "confai-gpu/modules/6.18.0/extra/nvidia.ko";
+        let module = |tree: &str| fs_err::read(fixture.path(tree).join(nvidia));
+        assert!(module("first")? != module("other")?);
+        Ok(())
+    }
 }
