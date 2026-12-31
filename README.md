@@ -63,6 +63,10 @@ rustfmt (rewriting files in place) and runs clippy over all targets. CI runs bot
 dependency licenses and advisories (`deny.toml`) — if your change touches
 `Cargo.toml`/`Cargo.lock`, run that too before opening a PR.
 
+To exercise the root disk builder on Linux, install the build tools listed
+under `confos rootfs` plus `fsck.erofs`, `sfdisk` and `veritysetup`, then run
+`cargo test --bin confos rootfs -- --ignored`.
+
 On Linux, run the cloud-init and writable-state regressions with:
 
 ```bash
@@ -150,6 +154,32 @@ confos build myimage \
     --memory 8G --smp 4 \
     --firmware output/OVMF.fd
 ```
+
+### `confos rootfs` — build a separate read-only root disk
+
+```bash
+confos rootfs <tree> <output.raw>
+```
+
+Supply a prepared guest filesystem tree. Choose a new output path outside
+that tree, on a filesystem that supports hard links. The builder runs
+`systemd-repart` and `mkfs.erofs` from the Linux build host (tested with
+systemd 259 and erofs-utils 1.9). Use the same tool versions and input tree,
+including ownership and permissions, for repeatable builds.
+
+Use a separate boot image whose initrd supports this layout. Attach the disk
+read-only with virtio-blk serial `confai-rootfs`. Treat the root hash in
+partition 3 as untrusted: the host can replace all three partitions. The
+initrd must measure the hash and the verifier must compare the measured
+hash against an independently authenticated pin.
+
+The GPT uses 512-byte sectors:
+
+| Partition | Label | Contents |
+|-----------|-------|----------|
+| 1 | `confai-root-data` | Read-only EROFS |
+| 2 | `confai-root-verity` | dm-verity superblock and hash tree |
+| 3 | `confai-root-hash` | 64 lowercase ASCII hex bytes of the SHA-256 root hash, then 4,032 zero bytes |
 
 ### `confos run` — boot a built VM in QEMU
 

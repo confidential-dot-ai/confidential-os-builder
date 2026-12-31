@@ -1,3 +1,5 @@
+mod rootfs;
+
 use clap::Parser;
 use clap_verbosity_flag::Verbosity;
 use confos::{
@@ -27,6 +29,8 @@ enum Commands {
     KernelSource(KernelSourceArgs),
     /// Build base image with dm-verity, UKI, and IGVM for measured boot
     Build(Box<BuildArgs>),
+    /// Build a read-only root disk with dm-verity from a prepared tree
+    Rootfs(rootfs::Args),
     /// Generate IGVM files for additional SMP counts from a sealed output
     Igvm(IgvmArgs),
     /// Build and push an image to an OCI registry using oras
@@ -61,6 +65,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Kernel(args) => commands::kernel::run(args),
         Commands::KernelSource(args) => commands::kernel::prepare_source(args),
         Commands::Build(args) => commands::build::run(args),
+        Commands::Rootfs(args) => rootfs::run(args),
         Commands::Igvm(args) => commands::igvm::run(args),
         Commands::Push(args) => commands::push::run(args),
         Commands::Pull(args) => commands::pull::run(args),
