@@ -69,7 +69,9 @@ under `confos rootfs` plus `fsck.erofs`, `sfdisk` and `veritysetup`, then run
 install `systemd-repart`, `mkfs.vfat`, mtools and `sfdisk`, then run
 `cargo test --bin confos boot_disk -- --ignored` and
 `cargo test --test boot_disk -- --ignored`. For launch measurements, also
-install `ukify`, then run `cargo test --test boot_measure -- --ignored` and
+install `ukify`, then run `cargo test --test boot_measure -- --ignored`. The
+boot UKI tests also read `linuxx64.efi.stub` and `systemd-bootx64.efi` from
+`/usr/lib/systemd/boot/efi` (Ubuntu package `systemd-boot-efi`); run them with
 `cargo test --test boot_uki -- --ignored`.
 
 On Linux, run the cloud-init and writable-state regressions with:
