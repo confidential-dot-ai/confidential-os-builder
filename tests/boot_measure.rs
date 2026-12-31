@@ -2,7 +2,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
+const BOOT_MANIFEST_SCHEMA: &str =
+    include_str!("fixtures/attestation-spec/boot-manifest.schema.json");
+const COMMON_SCHEMA: &str = include_str!("fixtures/attestation-spec/common.schema.json");
 const TDVF: &str = "firmware/OVMF.inteltdx.fd";
 const SNP_OVMF: &str = "output/OVMF.fd";
 
@@ -73,6 +77,86 @@ fn shape_check_rejects_malformed_members() {
     let extra_register = serde_json::json!({"tdx": {"mrtd": hex, "rtmr0": hex, "rtmr1": hex, "rtmr2": hex}, "snp": {"measurements": [hex]}});
     for invalid in [uppercase, short, empty_list, extra_register] {
         assert!(!has_boot_manifest_member_shape(&invalid));
+    }
+}
+
+#[test]
+fn pinned_schemas_are_unmodified() {
+    let digest = |text: &str| hex::encode(Sha256::digest(text));
+    assert_eq!(
+        digest(BOOT_MANIFEST_SCHEMA),
+        "bcbb4120804d15439f20400fa351c8826c584e59559d016233947e28ac4c317f"
+    );
+    assert_eq!(
+        digest(COMMON_SCHEMA),
+        "7ac90d295b46cd5e6ba420e9ad19b2c3f87fb9021567a8944f811bb51ccf04ec"
+    );
+}
+
+fn pinned_schemas() -> (Value, Value) {
+    let manifest = serde_json::from_str(BOOT_MANIFEST_SCHEMA).unwrap();
+    let common = serde_json::from_str(COMMON_SCHEMA).unwrap();
+    (manifest, common)
+}
+
+#[test]
+fn pinned_contract_members_are_the_ones_boot_measure_writes() {
+    let (manifest, common) = pinned_schemas();
+    let hex384_ref = json!({"$ref": "common.schema.json#/$defs/hex384"});
+    let tdx = json!({
+        "type": "object",
+        "required": ["mrtd", "rtmr1", "rtmr2"],
+        "properties": {"mrtd": hex384_ref, "rtmr1": hex384_ref, "rtmr2": hex384_ref},
+        "additionalProperties": false
+    });
+    let snp = json!({
+        "type": "object",
+        "required": ["measurements"],
+        "properties": {
+            "measurements": {"type": "array", "items": hex384_ref, "minItems": 1}
+        },
+        "additionalProperties": false
+    });
+    let hex384 = json!({"type": "string", "pattern": "^[0-9a-f]{96}$", "maxLength": 96});
+    assert_eq!(manifest["properties"]["tdx"], tdx);
+    assert_eq!(manifest["properties"]["snp"], snp);
+    assert_eq!(common["$defs"]["hex384"], hex384);
+    let required = manifest["required"].as_array().unwrap();
+    assert!(required.contains(&json!("tdx")) && required.contains(&json!("snp")));
+}
+
+fn instance_from_schema(manifest: &Value, list_len: usize, value: &str) -> Value {
+    let fields = |member: &str| {
+        manifest["properties"][member]["properties"]
+            .as_object()
+            .unwrap()
+    };
+    let tdx: serde_json::Map<_, _> = fields("tdx")
+        .keys()
+        .map(|k| (k.clone(), json!(value)))
+        .collect();
+    let snp: serde_json::Map<_, _> = fields("snp")
+        .keys()
+        .map(|k| (k.clone(), json!(vec![value; list_len])))
+        .collect();
+    json!({"tdx": tdx, "snp": snp})
+}
+
+#[test]
+fn shape_check_agrees_with_the_pinned_schema() {
+    let (manifest, _) = pinned_schemas();
+    let min_items = &manifest["properties"]["snp"]["properties"]["measurements"]["minItems"];
+    let min_items = min_items.as_u64().unwrap() as usize;
+    let hex = "0f".repeat(48);
+    assert!(has_boot_manifest_member_shape(&instance_from_schema(
+        &manifest, min_items, &hex
+    )));
+    let too_few = instance_from_schema(&manifest, min_items - 1, &hex);
+    let uppercase = instance_from_schema(&manifest, min_items, &hex.to_uppercase());
+    let mut extra_field = instance_from_schema(&manifest, min_items, &hex);
+    extra_field["tdx"]["undeclared"] = json!(hex);
+    for forbidden in [too_few, uppercase, extra_field] {
+        assert!(!has_boot_manifest_member_shape(&forbidden));
     }
 }
 

@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["schema", "name", "version", "source", "kernel_version", "tdx", "snp"],
+  "properties": {
+    "schema": {"const": "confos.boot-manifest/v1"},
+    "name": {"enum": ["boot-ta", "boot-worker"]},
+    "version": {"$ref": "#/$defs/version"},
+    "source": {"$ref": "common.schema.json#/$defs/source"},
+    "kernel_version": {"type": "string", "minLength": 1},
+    "nvidia_driver_version": {"type": "string", "minLength": 1},
+    "tdx": {
+      "type": "object",
+      "required": ["mrtd", "rtmr1", "rtmr2"],
+      "properties": {
+        "mrtd": {"$ref": "common.schema.json#/$defs/hex384"},
+        "rtmr1": {"$ref": "common.schema.json#/$defs/hex384"},
+        "rtmr2": {"$ref": "common.schema.json#/$defs/hex384"}
+      },
+      "additionalProperties": false
+    },
+    "snp": {
+      "type": "object",
+      "required": ["measurements"],
+      "properties": {
+        "measurements": {
+          "type": "array",
+          "items": {"$ref": "common.schema.json#/$defs/hex384"},
+          "minItems": 1
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "if": {
+    "properties": {"name": {"const": "boot-worker"}}
+  },
+  "then": {"required": ["nvidia_driver_version"]},
+  "else": {"not": {"required": ["nvidia_driver_version"]}},
+  "$defs": {
+    "version": {
+      "type": "string",
+      "pattern": "^v?(?:0|[1-9][0-9]*)(?:\\.(?:0|[1-9][0-9]*)){2}(?:-(?:(?:0|[1-9][0-9]*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:(?:0|[1-9][0-9]*)|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$",
+      "not": {"pattern": "\\n"}
+    }
+  }
+}

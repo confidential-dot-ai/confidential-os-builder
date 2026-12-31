@@ -255,4 +255,57 @@ mod tests {
         }
         Ok(())
     }
+
+    fn property_names(schema: &serde_json::Value, member: &str) -> Vec<String> {
+        schema["properties"][member]["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn serialized_measurements_use_the_pinned_schema_members() -> Result<()> {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/attestation-spec/boot-manifest.schema.json"
+        ))?;
+        let dir = tempfile::tempdir()?;
+        let snp = write_snp_igvms(
+            &fs_err::read(SNP_OVMF)?,
+            &[0x42; 1 << 16],
+            &[1, 2],
+            dir.path(),
+        )?;
+        let hex = "0f".repeat(48);
+        let tdx = TdxLaunchTuple {
+            mrtd: hex.clone(),
+            rtmr1: hex.clone(),
+            rtmr2: hex,
+        };
+        let json = serde_json::to_value(LaunchMeasurements { tdx, snp })?;
+        let keys = |value: &serde_json::Value| {
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&json), ["snp", "tdx"]);
+        assert_eq!(keys(&json["tdx"]), property_names(&schema, "tdx"));
+        assert_eq!(keys(&json["snp"]), property_names(&schema, "snp"));
+        let measurements = json["snp"]["measurements"].as_array().unwrap();
+        assert_eq!(measurements.len(), 2);
+        for value in measurements {
+            let value = value.as_str().unwrap();
+            assert!(
+                value.len() == 96
+                    && value
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            );
+        }
+        Ok(())
+    }
 }
