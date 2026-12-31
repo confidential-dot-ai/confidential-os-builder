@@ -25,32 +25,41 @@ pub(crate) struct Args {
 
 pub(crate) fn run(args: &Args) -> Result<()> {
     let disk = StagedDisk::new(&args.output)?;
-    let work = disk.work.path();
-    stage_esp_files(args, work)?;
-    write_definition(work)?;
-    install_mcopy_in_sorted_order(&work.join("bin"))?;
-    repart(work, &disk.image)?;
+    let inputs = disk.inputs.path();
+    stage_esp_files(args, inputs)?;
+    write_definition(inputs)?;
+    install_mcopy_in_sorted_order(&inputs.join("bin"))?;
+    ensure_sorted_mcopy_runs(&inputs.join("bin"))?;
+    run_repart(repart_command(inputs, &disk.image)?)?;
     disk.publish()
 }
 
+/// The disk is staged beside the output; repart reads and runs only files under `inputs`.
 struct StagedDisk {
-    work: tempfile::TempDir,
+    _disk_dir: tempfile::TempDir,
+    inputs: tempfile::TempDir,
     image: PathBuf,
     output: PathBuf,
 }
 
 impl StagedDisk {
     fn new(requested: &Path) -> Result<Self> {
+        Self::new_with_temp_root(requested, &std::env::temp_dir())
+    }
+
+    fn new_with_temp_root(requested: &Path, temp_root: &Path) -> Result<Self> {
         let parent = requested.parent().context("missing output directory")?;
         let dir = fs_err::canonicalize(Path::new(".").join(parent))?;
         let output = new_output_path(&dir, requested)?;
-        let work = tempfile::Builder::new()
+        let disk_dir = tempfile::Builder::new()
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(&dir)
             .with_context(|| format!("staging boot disk in {}", dir.display()))?;
-        let image = work.path().join("boot.raw");
+        let image = disk_dir.path().join("boot.raw");
+        let inputs = private_inputs_dir(temp_root, &dir)?;
         Ok(Self {
-            work,
+            _disk_dir: disk_dir,
+            inputs,
             image,
             output,
         })
@@ -60,6 +69,18 @@ impl StagedDisk {
         fs_err::hard_link(self.image, self.output)?;
         Ok(())
     }
+}
+
+fn private_inputs_dir(temp_root: &Path, output_dir: &Path) -> Result<tempfile::TempDir> {
+    let root = fs_err::canonicalize(temp_root)?;
+    ensure!(
+        !root.starts_with(output_dir),
+        "TMPDIR must not be the output directory or lie under it"
+    );
+    tempfile::Builder::new()
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(&root)
+        .context("staging boot disk inputs in the system temp directory")
 }
 
 fn new_output_path(dir: &Path, requested: &Path) -> Result<PathBuf> {
@@ -103,28 +124,47 @@ fn install_mcopy_in_sorted_order(bin: &Path) -> Result<()> {
     Ok(())
 }
 
+// INVARIANT: repart silently falls back to an unsorted mcopy if the wrapper cannot run.
+fn ensure_sorted_mcopy_runs(bin: &Path) -> Result<()> {
+    let output = Command::new(bin.join("mcopy"))
+        .env_clear()
+        .arg("--version")
+        .output()
+        .context("the system temp directory must allow executables; set TMPDIR to one that does")?;
+    ensure!(
+        output.status.success(),
+        "the sorted mcopy wrapper failed ({}); is /usr/bin/mcopy installed?",
+        output.status
+    );
+    Ok(())
+}
+
 fn repart_search_path(bin: &Path) -> Result<OsString> {
     let dirs = [bin, Path::new("/usr/bin"), Path::new("/usr/sbin")];
     std::env::join_paths(dirs).context("staging directory cannot be a PATH entry")
 }
 
-fn repart(work: &Path, image: &Path) -> Result<()> {
-    let output = Command::new("/usr/bin/systemd-repart")
+fn repart_command(inputs: &Path, image: &Path) -> Result<Command> {
+    let mut command = Command::new("/usr/bin/systemd-repart");
+    command
         .env_clear()
         .env("SOURCE_DATE_EPOCH", "0")
-        .env("TMPDIR", work)
-        .env("PATH", repart_search_path(&work.join("bin"))?)
+        .env("TMPDIR", inputs)
+        .env("PATH", repart_search_path(&inputs.join("bin"))?)
         .args(["--offline=yes", "--empty=create", "--dry-run=no"])
         .arg(format!("--size={DISK_SIZE}"))
         .arg("--sector-size=512")
         .arg(format!("--seed={BOOT_DISK_SEED}"))
         .arg("--copy-source")
-        .arg(work)
+        .arg(inputs)
         .arg("--definitions")
-        .arg(work)
-        .arg(image)
-        .output()
-        .context("running systemd-repart")?;
+        .arg(inputs)
+        .arg(image);
+    Ok(command)
+}
+
+fn run_repart(mut command: Command) -> Result<()> {
+    let output = command.output().context("running systemd-repart")?;
     ensure!(
         output.status.success(),
         "systemd-repart failed ({}): {}",
@@ -161,6 +201,70 @@ mod tests {
         fs_err::write(&output, b"existing")?;
         assert!(disk.publish().is_err());
         assert_eq!(fs_err::read(&output)?, b"existing");
+        Ok(())
+    }
+
+    #[test]
+    fn repart_runs_nothing_from_the_output_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let disk = StagedDisk::new(&dir.path().join("boot.raw"))?;
+        let command = repart_command(disk.inputs.path(), &disk.image)?;
+        let (_, path) = command
+            .get_envs()
+            .find(|(name, _)| *name == "PATH")
+            .unwrap();
+        let output_dir = fs_err::canonicalize(dir.path())?;
+        for entry in std::env::split_paths(path.unwrap()) {
+            assert!(!fs_err::canonicalize(&entry)
+                .unwrap_or(entry)
+                .starts_with(&output_dir));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_inputs_under_the_output_directory() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let error = StagedDisk::new_with_temp_root(&dir.path().join("boot.raw"), dir.path());
+        assert!(error.is_err_and(|e| e.to_string().contains("TMPDIR")));
+        assert_eq!(fs_err::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn stages_inputs_at_the_real_path_of_a_symlinked_tmpdir() -> Result<()> {
+        let (dir, private) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        std::os::unix::fs::symlink(private.path(), dir.path().join("link"))?;
+        let disk =
+            StagedDisk::new_with_temp_root(&dir.path().join("boot.raw"), &dir.path().join("link"))?;
+        let output_dir = fs_err::canonicalize(dir.path())?;
+        assert!(!disk.inputs.path().starts_with(&output_dir));
+        assert!(disk
+            .inputs
+            .path()
+            .starts_with(fs_err::canonicalize(private.path())?));
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_wrapper_that_cannot_run() -> Result<()> {
+        let bin = tempfile::tempdir()?;
+        install_mcopy_in_sorted_order(&bin.path().join("bin"))?;
+        let mcopy = bin.path().join("bin/mcopy");
+        fs_err::set_permissions(&mcopy, Permissions::from_mode(0o600))?;
+        let error = ensure_sorted_mcopy_runs(&bin.path().join("bin")).unwrap_err();
+        assert!(format!("{error:#}").contains("TMPDIR"));
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_a_staged_disk_removes_both_staging_directories() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let disk = StagedDisk::new(&dir.path().join("boot.raw"))?;
+        let inputs = disk.inputs.path().to_path_buf();
+        drop(disk);
+        assert!(!inputs.exists());
+        assert_eq!(fs_err::read_dir(dir.path())?.count(), 0);
         Ok(())
     }
 }

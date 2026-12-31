@@ -195,14 +195,19 @@ confos boot-disk --uki <uki.efi> --bootloader <systemd-bootx64.efi> <output.raw>
 |---|---|
 | `--uki <PATH>` | Prepared unified kernel image, copied unchanged to `EFI/Linux/uki.efi`. |
 | `--bootloader <PATH>` | systemd-boot EFI binary, copied unchanged to `EFI/BOOT/BOOTX64.EFI`. |
-| `<output.raw>` | New file on a filesystem that supports hard links and executables: the builder runs its sorted `mcopy` script from a staging directory beside the output. That path must not contain `:`. |
+| `<output.raw>` | New file on a filesystem that supports hard links; the disk is staged beside it. |
 
 The disk is exactly 512 MiB: a GPT with 512-byte sectors and one ESP that
-holds only those two files. The builder runs `/usr/bin/systemd-repart`,
-with only `/usr/bin` and `/usr/sbin` on its search path and no inherited
-environment, to drive `mkfs.vfat` and mtools. Byte-identical builds were checked with systemd 259, dosfstools
-4.2 and mtools 4.0.49. Other versions may give different bytes, so use the
-same tool versions and inputs for repeatable builds.
+holds only those two files. The builder runs `/usr/bin/systemd-repart` with no
+inherited environment to drive `mkfs.vfat` and mtools. Its search path is the
+private directory holding the sorted `mcopy` script, then `/usr/bin` and
+`/usr/sbin`. That directory and the staged inputs live under the system temp
+directory (`TMPDIR`), which must allow executables, must be writable only by
+you or be sticky (as `/tmp` is), must not be the output directory or lie
+under it, and whose path must not contain `:`. The builder fails if the script
+cannot run there. Byte-identical builds were checked with systemd 259,
+dosfstools 4.2 and mtools 4.0.49. Other versions may give different bytes, so
+use the same tool versions and inputs for repeatable builds.
 
 ### `confos boot-measure` — build SEV-SNP IGVMs and predict launch measurements
 
