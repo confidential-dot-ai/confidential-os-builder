@@ -72,7 +72,9 @@ install `systemd-repart`, `mkfs.vfat`, mtools and `sfdisk`, then run
 install `ukify`, then run `cargo test --test boot_measure -- --ignored`. The
 boot UKI tests also read `linuxx64.efi.stub` and `systemd-bootx64.efi` from
 `/usr/lib/systemd/boot/efi` (Ubuntu package `systemd-boot-efi`); run them with
-`cargo test --test boot_uki -- --ignored`.
+`cargo test --test boot_uki -- --ignored`. The GPU overlay tests need `openssl`,
+`cpio` and a kernel `sign-file` (`CONFOS_TEST_SIGN_FILE`, or Linux headers);
+run them with `cargo test --bin confos boot_gpu_overlay -- --ignored`.
 
 On Linux, run the cloud-init and writable-state regressions with:
 
