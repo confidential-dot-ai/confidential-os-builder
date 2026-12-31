@@ -70,38 +70,15 @@ fn new_output_path(dir: &Path, requested: &Path) -> Result<PathBuf> {
 fn write_definitions(dir: &Path) -> Result<()> {
     fs_err::write(
         dir.join("10-root.conf"),
-        "\
-[Partition]
-Type=root
-Label=confai-root-data
-CopyFiles=/
-Verity=data
-VerityMatchKey=root
-ReadOnly=yes
-Minimize=best
-Format=erofs
-",
+        include_str!("rootfs/10-root.conf"),
     )?;
     fs_err::write(
         dir.join("20-verity.conf"),
-        "\
-[Partition]
-Type=root-verity
-Label=confai-root-verity
-Verity=hash
-VerityMatchKey=root
-Minimize=best
-",
+        include_str!("rootfs/20-verity.conf"),
     )?;
     fs_err::write(
         dir.join("30-hash.conf"),
-        "\
-[Partition]
-Type=linux-generic
-Label=confai-root-hash
-SizeMinBytes=4096
-SizeMaxBytes=4096
-",
+        include_str!("rootfs/30-hash.conf"),
     )?;
     Ok(())
 }
