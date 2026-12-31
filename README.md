@@ -68,7 +68,8 @@ under `confos rootfs` plus `fsck.erofs`, `sfdisk` and `veritysetup`, then run
 `cargo test --bin confos rootfs -- --ignored`. For the boot disk builder,
 install `systemd-repart`, `mkfs.vfat`, mtools and `sfdisk`, then run
 `cargo test --bin confos boot_disk -- --ignored` and
-`cargo test --test boot_disk -- --ignored`.
+`cargo test --test boot_disk -- --ignored`. For launch measurements, also
+install `ukify`, then run `cargo test --test boot_measure -- --ignored`.
 
 On Linux, run the cloud-init and writable-state regressions with:
 
@@ -202,6 +203,26 @@ with only `/usr/bin` and `/usr/sbin` on its search path and no inherited
 environment, to drive `mkfs.vfat` and mtools. Byte-identical builds were checked with systemd 259, dosfstools
 4.2 and mtools 4.0.49. Other versions may give different bytes, so use the
 same tool versions and inputs for repeatable builds.
+
+### `confos boot-measure` — build SEV-SNP IGVMs and predict launch measurements
+
+```bash
+confos boot-measure --boot-disk <boot.raw> --tdx-firmware <TDVF.fd> \
+    --snp-firmware <OVMF.fd> --smp <N> [--smp <N>...] <output-dir>
+```
+
+| Arg / flag | Purpose |
+|---|---|
+| `--boot-disk <PATH>` | Disk from `confos boot-disk`. Its `EFI/Linux/uki.efi` goes unchanged into every IGVM. |
+| `--tdx-firmware <PATH>` | TDX firmware that boots the disk, for example `firmware/OVMF.inteltdx.fd`. |
+| `--snp-firmware <PATH>` | IGVM-capable OVMF, for example `output/OVMF.fd`. |
+| `--smp <N>` | vCPU count of one IGVM. Repeat for each count; counts must be distinct and non-zero. |
+| `<output-dir>` | New directory with `guest-smp<N>.igvm` per count and `measurements.json`. The command fails if the path exists. |
+
+TDX boots the boot disk; SEV-SNP boots an IGVM with the firmware and the same
+UKI. `measurements.json` holds the `tdx` and `snp` members of
+`confos.boot-manifest/v1`, computed offline: TDX values from the firmware and
+boot disk, SNP launch digests of the IGVMs in ascending vCPU-count order.
 
 ### `confos run` — boot a built VM in QEMU
 
