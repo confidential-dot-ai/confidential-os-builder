@@ -268,9 +268,15 @@ fn boot_measure_maps_each_count_to_its_single_count_build() {
         &two["snp"]["measurements"][0],
     ];
     assert_eq!(together["snp"]["measurements"], json!(singles));
-    for (name, single) in [("guest-smp1.igvm", "one"), ("guest-smp2.igvm", "two")] {
+    let files = [("guest-smp1.igvm", "one"), ("guest-smp2.igvm", "two")];
+    for (index, (name, single)) in files.into_iter().enumerate() {
         let file = |run: &str| std::fs::read(ws.path(run).join(name)).unwrap();
         assert!(file("together") == file(single) && file("ascending") == file(single));
+        let digest = igvm_tools::measure::measure_snp_bytes(&file("together"), false).unwrap();
+        assert_eq!(
+            together["snp"]["measurements"][index],
+            hex::encode(digest.launch_digest)
+        );
     }
 }
 

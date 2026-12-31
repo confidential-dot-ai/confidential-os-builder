@@ -317,10 +317,7 @@ fn do_build(args: &BuildArgs) -> Result<(), String> {
 fn do_measure(args: &MeasureArgs) -> Result<(), String> {
     let blob =
         std::fs::read(&args.igvm_file).map_err(|e| format!("read {}: {e}", args.igvm_file))?;
-    let igvm =
-        igvm::IgvmFile::new_from_binary(&blob, None).map_err(|e| format!("parse igvm: {e}"))?;
-
-    let result = measure::measure_snp(&igvm, args.verbose)?;
+    let result = measure::measure_snp_bytes(&blob, args.verbose)?;
 
     eprintln!("Pages: {}, VMSAs: {}", result.page_count, result.vmsa_count);
     println!("{}", hex::encode(result.launch_digest));
