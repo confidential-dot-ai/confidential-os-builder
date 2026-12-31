@@ -1,4 +1,5 @@
 mod boot_disk;
+mod boot_gpu_overlay;
 mod boot_measure;
 mod boot_uki;
 mod rootfs;
@@ -37,6 +38,8 @@ enum Commands {
     Rootfs(rootfs::Args),
     /// Build a fixed-size ESP boot disk from a prepared unified kernel image
     BootDisk(boot_disk::Args),
+    /// Sign the NVIDIA modules and pack them with the GSP firmware for the boot-worker initrd
+    BootGpuOverlay(boot_gpu_overlay::Args),
     /// Build SEV-SNP IGVMs and predict TDX and SEV-SNP launch measurements for a boot disk
     BootMeasure(boot_measure::Args),
     /// Build the trust-anchor unified kernel image with `roothash=measured`
@@ -77,6 +80,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Build(args) => commands::build::run(args),
         Commands::Rootfs(args) => rootfs::run(args),
         Commands::BootDisk(args) => boot_disk::run(args),
+        Commands::BootGpuOverlay(args) => boot_gpu_overlay::run(args),
         Commands::BootMeasure(args) => boot_measure::run(args),
         Commands::BootUki(args) => boot_uki::run(args),
         Commands::Igvm(args) => commands::igvm::run(args),
