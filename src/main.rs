@@ -1,4 +1,5 @@
 mod boot_disk;
+mod boot_measure;
 mod rootfs;
 
 use clap::Parser;
@@ -34,6 +35,8 @@ enum Commands {
     Rootfs(rootfs::Args),
     /// Build a fixed-size ESP boot disk from a prepared unified kernel image
     BootDisk(boot_disk::Args),
+    /// Build SEV-SNP IGVMs and predict TDX and SEV-SNP launch measurements for a boot disk
+    BootMeasure(boot_measure::Args),
     /// Generate IGVM files for additional SMP counts from a sealed output
     Igvm(IgvmArgs),
     /// Build and push an image to an OCI registry using oras
@@ -70,6 +73,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Build(args) => commands::build::run(args),
         Commands::Rootfs(args) => rootfs::run(args),
         Commands::BootDisk(args) => boot_disk::run(args),
+        Commands::BootMeasure(args) => boot_measure::run(args),
         Commands::Igvm(args) => commands::igvm::run(args),
         Commands::Push(args) => commands::push::run(args),
         Commands::Pull(args) => commands::pull::run(args),
