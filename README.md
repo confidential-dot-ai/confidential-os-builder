@@ -69,7 +69,8 @@ under `confos rootfs` plus `fsck.erofs`, `sfdisk` and `veritysetup`, then run
 install `systemd-repart`, `mkfs.vfat`, mtools and `sfdisk`, then run
 `cargo test --bin confos boot_disk -- --ignored` and
 `cargo test --test boot_disk -- --ignored`. For launch measurements, also
-install `ukify`, then run `cargo test --test boot_measure -- --ignored`.
+install `ukify`, then run `cargo test --test boot_measure -- --ignored` and
+`cargo test --test boot_uki -- --ignored`.
 
 On Linux, run the cloud-init and writable-state regressions with:
 
@@ -184,6 +185,28 @@ The GPT uses 512-byte sectors:
 | 1 | `confai-root-data` | Read-only EROFS |
 | 2 | `confai-root-verity` | dm-verity superblock and hash tree |
 | 3 | `confai-root-hash` | 64 lowercase ASCII hex bytes of the SHA-256 root hash, then 4,032 zero bytes |
+
+### `confos boot-uki` — build the trust-anchor (`boot-ta`) unified kernel image
+
+```bash
+confos boot-uki --kernel-dir output/kernel --initrd <initrd> \
+    --stub <linuxx64.efi.stub> --cmdline-file <cmdline> <uki.efi>
+```
+
+| Arg / flag | Purpose |
+|---|---|
+| `--kernel-dir <DIR>` | `confos kernel` output with `vmlinuz` and `manifest.json`. The kernel must be built without `--kernel-config-fragment`, so modules stay disabled, and must match the manifest digest. |
+| `--initrd <PATH>` | Prepared initrd, copied unchanged into the UKI. It must accept `roothash=measured`; the current `mkosi/initrd` does not. |
+| `--stub <PATH>` | systemd-stub EFI binary. |
+| `--cmdline-file <PATH>` | One line of printable ASCII with the base kernel command line. It must not contain `roothash=`, a standalone `--` word or an unclosed quote, and with ` roothash=measured` appended it must fit in 2047 bytes. |
+| `<uki.efi>` | New file on a filesystem that supports hard links. The command fails if the path exists. |
+
+The builder runs `/usr/bin/ukify` with `/usr/bin` and `/usr/sbin` as its
+search path, no inherited environment and no `ukify.conf`. `.uname` comes
+from the kernel manifest, and `.osrel` is fixed to `ID=confos` and
+`VARIANT_ID=boot-ta`. The output feeds `confos boot-disk` and
+`confos boot-measure`. Byte-identical builds were checked with ukify 259;
+other ukify or stub versions may give different bytes.
 
 ### `confos boot-disk` — build a fixed-size ESP boot disk
 

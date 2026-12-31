@@ -1,5 +1,6 @@
 mod boot_disk;
 mod boot_measure;
+mod boot_uki;
 mod rootfs;
 
 use clap::Parser;
@@ -37,6 +38,8 @@ enum Commands {
     BootDisk(boot_disk::Args),
     /// Build SEV-SNP IGVMs and predict TDX and SEV-SNP launch measurements for a boot disk
     BootMeasure(boot_measure::Args),
+    /// Build the trust-anchor unified kernel image with `roothash=measured`
+    BootUki(boot_uki::Args),
     /// Generate IGVM files for additional SMP counts from a sealed output
     Igvm(IgvmArgs),
     /// Build and push an image to an OCI registry using oras
@@ -74,6 +77,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Rootfs(args) => rootfs::run(args),
         Commands::BootDisk(args) => boot_disk::run(args),
         Commands::BootMeasure(args) => boot_measure::run(args),
+        Commands::BootUki(args) => boot_uki::run(args),
         Commands::Igvm(args) => commands::igvm::run(args),
         Commands::Push(args) => commands::push::run(args),
         Commands::Pull(args) => commands::pull::run(args),
