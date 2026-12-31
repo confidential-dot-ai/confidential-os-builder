@@ -171,10 +171,20 @@ confos rootfs <tree> <output.raw>
 ```
 
 Supply a prepared guest filesystem tree. Choose a new output path outside
-that tree, on a filesystem that supports hard links. The builder runs
-`systemd-repart` and `mkfs.erofs` from the Linux build host (tested with
-systemd 259 and erofs-utils 1.9). Use the same tool versions and input tree,
-including ownership and permissions, for repeatable builds.
+that tree, on a filesystem that supports hard links; the disk is staged
+beside the output. The partition definitions and `systemd-repart`'s
+temporary files, including its full copy of the tree, live in a private
+directory under the system temp directory (`TMPDIR`). `TMPDIR` must be
+writable only by you or be sticky (as `/tmp` is), must not be the output
+directory, lie under it, or lie inside the tree, and needs free space for a
+copy of the tree; if `/tmp` is a RAM-backed tmpfs, point `TMPDIR` at a
+private directory on disk for large trees. The builder fails without output
+if that space runs out. It runs `systemd-repart` and `mkfs.erofs` from the
+Linux build host (tested with systemd 259 and erofs-utils 1.9). Use the same
+tool versions, input tree (including ownership and permissions) and `TMPDIR`
+filesystem type for repeatable builds: repart stages the root directory
+there, and its extended attributes reach the image in that filesystem's
+order.
 
 Use a separate boot image whose initrd supports this layout. Attach the disk
 read-only with virtio-blk serial `confai-rootfs`. Treat the root hash in

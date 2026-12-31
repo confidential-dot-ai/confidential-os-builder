@@ -5,8 +5,9 @@ use std::process::Command;
 
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
+use tempfile::TempDir;
 
-use crate::staged_output::{OutputPath, StagedFile};
+use crate::staged_output::{private_dir, OutputPath, StagedFile};
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -19,21 +20,43 @@ pub(crate) struct Args {
 pub(crate) fn run(args: &Args) -> Result<()> {
     let tree = fs_err::canonicalize(&args.tree)?;
     ensure!(tree.is_dir(), "{} is not a directory", tree.display());
-    let disk = staged_disk(&tree, &args.output)?;
-    write_definitions(disk.work())?;
-    let report = repart(&tree, disk.image(), disk.work())?;
+    let disk = StagedDisk::new(&tree, &args.output)?;
+    write_definitions(disk.inputs.path())?;
+    let report = run_repart(repart_command(&tree, &disk))?;
     let partitions = serde_json::from_slice(&report).context("invalid systemd-repart report")?;
-    write_root_hash(disk.image(), partitions).context("writing confai-root-hash")?;
+    write_root_hash(disk.file.image(), partitions).context("writing confai-root-hash")?;
     disk.publish()
 }
 
-fn staged_disk(tree: &Path, requested: &Path) -> Result<StagedFile> {
-    let output = OutputPath::resolve(requested)?;
-    ensure!(
-        !output.dir().starts_with(tree),
-        "output must be outside the tree"
-    );
-    StagedFile::new(&output, "rootfs.raw", "root disk")
+/// INVARIANT: only the image lies beside the output; repart's own files stay in `inputs`.
+struct StagedDisk {
+    file: StagedFile,
+    inputs: TempDir,
+}
+
+impl StagedDisk {
+    fn new(tree: &Path, requested: &Path) -> Result<Self> {
+        Self::new_with_temp_root(tree, requested, &std::env::temp_dir())
+    }
+
+    fn new_with_temp_root(tree: &Path, requested: &Path, temp_root: &Path) -> Result<Self> {
+        let output = OutputPath::resolve(requested)?;
+        ensure!(
+            !output.dir().starts_with(tree),
+            "output must be outside the tree"
+        );
+        ensure!(
+            !fs_err::canonicalize(temp_root)?.starts_with(tree),
+            "TMPDIR must not lie inside the tree"
+        );
+        let file = StagedFile::new(&output, "rootfs.raw", "root disk")?;
+        let inputs = private_dir(temp_root, &output, "root disk")?;
+        Ok(Self { file, inputs })
+    }
+
+    fn publish(self) -> Result<()> {
+        self.file.publish()
+    }
 }
 
 fn write_definitions(dir: &Path) -> Result<()> {
@@ -52,10 +75,12 @@ fn write_definitions(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn repart(tree: &Path, image: &Path, dir: &Path) -> Result<Vec<u8>> {
-    let output = Command::new("systemd-repart")
+fn repart_command(tree: &Path, disk: &StagedDisk) -> Command {
+    let (image, inputs) = (disk.file.image(), disk.inputs.path());
+    let mut command = Command::new("systemd-repart");
+    command
         .env("SOURCE_DATE_EPOCH", "0")
-        .env("TMPDIR", dir)
+        .env("TMPDIR", inputs)
         .args(["--offline=yes", "--empty=create", "--dry-run=no"])
         .arg("--size=auto")
         .args(["--sector-size=512", "--architecture=x86-64", "--json=short"])
@@ -63,10 +88,13 @@ fn repart(tree: &Path, image: &Path, dir: &Path) -> Result<Vec<u8>> {
         .arg("--copy-source")
         .arg(tree)
         .arg("--definitions")
-        .arg(dir)
-        .arg(image)
-        .output()
-        .context("running systemd-repart")?;
+        .arg(inputs)
+        .arg(image);
+    command
+}
+
+fn run_repart(mut command: Command) -> Result<Vec<u8>> {
+    let output = command.output().context("running systemd-repart")?;
     ensure!(
         output.status.success(),
         "systemd-repart failed ({}): {}",
@@ -244,7 +272,7 @@ mod tests {
         fs_err::create_dir(&tree)?;
         let alias = work.path().join("alias");
         std::os::unix::fs::symlink(&tree, &alias)?;
-        assert!(staged_disk(&tree.canonicalize()?, &alias.join("disk.raw")).is_err());
+        assert!(StagedDisk::new(&tree.canonicalize()?, &alias.join("disk.raw")).is_err());
         Ok(())
     }
 
@@ -253,10 +281,75 @@ mod tests {
         let tree = tempfile::tempdir()?;
         let output = tree.path().join("disk.raw");
         fs_err::write(&output, b"existing")?;
-        let error = staged_disk(&tree.path().canonicalize()?, &output)
+        let error = StagedDisk::new(&tree.path().canonicalize()?, &output)
             .err()
             .context("an output inside the tree must be refused")?;
         assert!(error.to_string().contains("outside the tree"), "{error}");
+        Ok(())
+    }
+
+    fn repart_inputs_dir(command: &Command) -> Result<PathBuf> {
+        let (_, tmpdir) = command
+            .get_envs()
+            .find(|(name, _)| *name == "TMPDIR")
+            .context("TMPDIR")?;
+        let mut args = command.get_args().skip_while(|arg| *arg != "--definitions");
+        let definitions = args.nth(1).context("--definitions")?;
+        ensure!(
+            tmpdir == Some(definitions),
+            "TMPDIR and --definitions differ"
+        );
+        Ok(PathBuf::from(definitions))
+    }
+
+    #[test]
+    fn repart_reads_nothing_from_the_output_directory() -> Result<()> {
+        let (tree, dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let disk = StagedDisk::new(tree.path(), &dir.path().join("disk.raw"))?;
+        let command = repart_command(tree.path(), &disk);
+        let inputs = repart_inputs_dir(&command)?;
+        assert!(!fs_err::canonicalize(&inputs)?.starts_with(fs_err::canonicalize(dir.path())?));
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_tmpdir_inside_the_tree() -> Result<()> {
+        let (tree, dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let tree = fs_err::canonicalize(tree.path())?;
+        let known = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1 << 30);
+        fs_err::File::open(&tree)?.set_modified(known)?;
+        let staged = StagedDisk::new_with_temp_root(&tree, &dir.path().join("disk.raw"), &tree);
+        let error = staged
+            .err()
+            .context("a TMPDIR inside the tree must be refused")?;
+        assert!(error.to_string().contains("inside the tree"), "{error}");
+        assert_eq!(fs_err::metadata(&tree)?.modified()?, known);
+        assert_eq!(fs_err::read_dir(&tree)?.count(), 0);
+        assert_eq!(fs_err::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_tmpdir_in_the_output_directory() -> Result<()> {
+        let (tree, dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let staged =
+            StagedDisk::new_with_temp_root(tree.path(), &dir.path().join("disk.raw"), dir.path());
+        let error = staged
+            .err()
+            .context("a TMPDIR in the output directory must be refused")?;
+        assert!(error.to_string().contains("output directory"), "{error}");
+        assert_eq!(fs_err::read_dir(dir.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_a_staged_disk_removes_both_staging_directories() -> Result<()> {
+        let (tree, dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let disk = StagedDisk::new(tree.path(), &dir.path().join("disk.raw"))?;
+        let inputs = disk.inputs.path().to_path_buf();
+        drop(disk);
+        assert!(!inputs.exists());
+        assert_eq!(fs_err::read_dir(dir.path())?.count(), 0);
         Ok(())
     }
 }
