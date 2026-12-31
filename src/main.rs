@@ -42,7 +42,7 @@ enum Commands {
     BootGpuOverlay(boot_gpu_overlay::Args),
     /// Build SEV-SNP IGVMs and predict TDX and SEV-SNP launch measurements for a boot disk
     BootMeasure(boot_measure::Args),
-    /// Build the trust-anchor unified kernel image with `roothash=measured`
+    /// Build the boot-ta or boot-worker unified kernel image with `roothash=measured`
     BootUki(boot_uki::Args),
     /// Generate IGVM files for additional SMP counts from a sealed output
     Igvm(IgvmArgs),
