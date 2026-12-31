@@ -1,0 +1,132 @@
+#!/bin/bash -p
+set -eEu
+shopt -s execfail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+TDX_RTMR3=/sys/devices/virtual/misc/tdx_guest/measurements/rtmr3:sha384
+SNP_KMR0=/sys/class/misc/sev-guest/measurements/mr0:sha384
+ROOT_SERIAL=confai-rootfs
+DEVICE_WAIT_SECONDS=30
+RTLOG_DIR=/run/confai-rtlog
+RTLOG_EVENTS=""
+
+# INVARIANT: power_off messages carry only fixed text, line numbers, register paths and event kinds.
+power_off() {
+    trap - ERR
+    set +e
+    echo "FATAL: $1; powering off" >&2
+    echo o > /proc/sysrq-trigger
+    while :; do sleep 1; done
+}
+trap 'power_off "unexpected failure on line $LINENO"' ERR
+
+is_lower_hex() {
+    [ "${#2}" -eq "$1" ] && [[ "$2" != *[!0123456789abcdef]* ]]
+}
+
+mount_kernel_filesystems() {
+    mount -t proc proc /proc || power_off "mount /proc"
+    mount -t sysfs sysfs /sys || power_off "mount /sys"
+    mount -t devtmpfs devtmpfs /dev || power_off "mount /dev"
+}
+
+select_register() {
+    for REGISTER in "$TDX_RTMR3" "$SNP_KMR0"; do
+        if [ -w "$REGISTER" ]; then return; fi
+    done
+    power_off "no writable TDX RTMR[3] or SNP KMR[0]"
+}
+
+virtio_root_disks() {
+    for sysdev in /sys/block/vd*; do
+        if [ "$(cat "$sysdev/serial" 2>/dev/null || true)" = "$ROOT_SERIAL" ]; then
+            echo "/dev/${sysdev##*/}"
+        fi
+    done
+}
+
+root_disk_attached() {
+    [ -n "$(virtio_root_disks)" ]
+}
+
+root_partitions_present() {
+    [ -e "${ROOT_DISK}1" ] && [ -e "${ROOT_DISK}2" ] && [ -e "${ROOT_DISK}3" ]
+}
+
+wait_until() {
+    local waited=0
+    until "$@"; do
+        [ "$waited" -lt "$DEVICE_WAIT_SECONDS" ] || return 1
+        sleep 1
+        waited=$((waited + 1))
+    done
+}
+
+find_root_disk() {
+    wait_until root_disk_attached || power_off "no disk with serial $ROOT_SERIAL"
+    ROOT_DISK=$(virtio_root_disks)
+    [ -n "$ROOT_DISK" ] && [ "$(echo "$ROOT_DISK" | wc -l)" -eq 1 ] \
+        || power_off "not exactly one disk with serial $ROOT_SERIAL"
+    wait_until root_partitions_present || power_off "root disk partitions 1-3 did not appear"
+    [ "$(virtio_root_disks)" = "$ROOT_DISK" ] || power_off "disks with serial $ROOT_SERIAL changed"
+}
+
+is_root_hash_partition() {
+    local hash=$1 copy=$2
+    is_lower_hex 64 "$hash" && { printf '%s' "$hash"; head -c 4032 /dev/zero; } | cmp -s - "$copy"
+}
+
+read_root_hash() {
+    head -c 4097 "${ROOT_DISK}3" > /root-hash-partition || power_off "read root disk partition 3"
+    ROOT_HASH=$(head -c 64 /root-hash-partition | tr -d '\0')
+    is_root_hash_partition "$ROOT_HASH" /root-hash-partition \
+        || power_off "root disk partition 3 is not 64 lowercase hex bytes and 4032 zeros"
+}
+
+mount_verity_root() {
+    veritysetup open "${ROOT_DISK}1" root "${ROOT_DISK}2" "$ROOT_HASH" \
+        || power_off "dm-verity open of the root disk"
+    mkdir -p /sysroot || power_off "create /sysroot"
+    mount -t erofs -o ro /dev/mapper/root /sysroot || power_off "mount the verity root"
+}
+
+mount_run() {
+    mkdir -p /run || power_off "create /run"
+    mount -t tmpfs tmpfs /run -o mode=0755,size=20%,nr_inodes=800k,strictatime,nosuid,nodev \
+        || power_off "mount /run"
+    mkdir -m 0755 "$RTLOG_DIR" || power_off "create $RTLOG_DIR"
+}
+
+write_rtlog() {
+    printf '{"events":[%s],"schema":"confos-rtlog/v1"}' "$RTLOG_EVENTS" > "$RTLOG_DIR/rtlog.json" \
+        && chmod 0644 "$RTLOG_DIR/rtlog.json"
+}
+
+# One write(2) of the 48 raw bytes: the register rejects any other size.
+extend_register() {
+    local digest
+    digest=$(printf 'confos-rtlog/v1\000%s\000%s' "$1" "$2" | sha384sum | cut -d' ' -f1)
+    is_lower_hex 96 "$digest" || power_off "hash the $1 event"
+    printf '%b' "$(printf '%s' "$digest" | sed 's/../\\x&/g')" > /rtlog-digest.bin \
+        && [ "$(wc -c < /rtlog-digest.bin)" -eq 48 ] || power_off "convert the $1 event digest"
+    dd if=/rtlog-digest.bin of="$REGISTER" bs=48 count=1 conv=nocreat status=none \
+        || power_off "extend $REGISTER with the $1 event"
+}
+
+# INVARIANT: rtlog.json holds exactly the events extended so far plus the one being extended.
+record_event() {
+    is_lower_hex 64 "$2" || power_off "record the $1 event"
+    RTLOG_EVENTS="$RTLOG_EVENTS${RTLOG_EVENTS:+,}{\"kind\":\"$1\",\"value\":\"sha256:$2\"}"
+    write_rtlog || power_off "write $RTLOG_DIR/rtlog.json"
+    extend_register "$1" "sha256:$2"
+}
+
+mount_kernel_filesystems
+select_register
+find_root_disk
+read_root_hash
+mount_run
+record_event rootfs "$ROOT_HASH"
+mount_verity_root
+mount --move /run /sysroot/run || power_off "move /run into the root"
+exec switch_root /sysroot /sbin/init || power_off "exec switch_root"
