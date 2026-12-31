@@ -210,6 +210,21 @@ from the kernel manifest, and `.osrel` is fixed to `ID=confos` and
 `confos boot-measure`. Byte-identical builds were checked with ukify 259;
 other ukify or stub versions may give different bytes.
 
+### `confos boot-gpu-overlay` — sign the NVIDIA modules for the boot-worker initrd
+
+```bash
+confos boot-gpu-overlay --kernel-dir output/kernel --modules <dir> --firmware <dir> \
+    --driver-version <version> --signing-cert <cert.pem> --signing-key <key.pem> <overlay.cpio>
+```
+
+`--modules` holds exactly the unsigned `nvidia.ko` and `nvidia-uvm.ko`, and
+`--firmware` only the GSP `*.bin` files. The certificate must be the one built
+into the kernel. The kernel tree's `scripts/sign-file` signs copies of the
+modules with SHA-512; only `sign-file` and `openssl` read the key. The output
+is a new uncompressed newc cpio holding
+`confai-gpu/modules/<kernel>/extra/*.ko` and
+`confai-gpu/firmware/nvidia/<version>/*.bin`, owned by root, with zero mtimes.
+
 ### `confos boot-disk` — build a fixed-size ESP boot disk
 
 ```bash
