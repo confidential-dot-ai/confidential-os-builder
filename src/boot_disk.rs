@@ -7,6 +7,8 @@ use std::time::SystemTime;
 
 use anyhow::{ensure, Context, Result};
 
+use crate::staged_output::{private_dir, OutputPath, StagedFile};
+
 const DISK_SIZE: u64 = 512 * 1024 * 1024;
 // INVARIANT: the measured GPT derives from this seed.
 const BOOT_DISK_SEED: &str = "d4f09d27-7e4e-4b1a-9c3a-deadbeef0004";
@@ -30,16 +32,14 @@ pub(crate) fn run(args: &Args) -> Result<()> {
     write_definition(inputs)?;
     install_mcopy_in_sorted_order(&inputs.join("bin"))?;
     ensure_sorted_mcopy_runs(&inputs.join("bin"))?;
-    run_repart(repart_command(inputs, &disk.image)?)?;
+    run_repart(repart_command(inputs, disk.file.image())?)?;
     disk.publish()
 }
 
 /// The disk is staged beside the output; repart reads and runs only files under `inputs`.
 struct StagedDisk {
-    _disk_dir: tempfile::TempDir,
+    file: StagedFile,
     inputs: tempfile::TempDir,
-    image: PathBuf,
-    output: PathBuf,
 }
 
 impl StagedDisk {
@@ -48,50 +48,14 @@ impl StagedDisk {
     }
 
     fn new_with_temp_root(requested: &Path, temp_root: &Path) -> Result<Self> {
-        let parent = requested.parent().context("missing output directory")?;
-        let dir = fs_err::canonicalize(Path::new(".").join(parent))?;
-        let output = new_output_path(&dir, requested)?;
-        let disk_dir = tempfile::Builder::new()
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir_in(&dir)
-            .with_context(|| format!("staging boot disk in {}", dir.display()))?;
-        let image = disk_dir.path().join("boot.raw");
-        let inputs = private_inputs_dir(temp_root, &dir)?;
-        Ok(Self {
-            _disk_dir: disk_dir,
-            inputs,
-            image,
-            output,
-        })
+        let output = OutputPath::resolve(requested)?;
+        let file = StagedFile::new(&output, "boot.raw", "boot disk")?;
+        let inputs = private_dir(temp_root, &output, "boot disk")?;
+        Ok(Self { file, inputs })
     }
 
     fn publish(self) -> Result<()> {
-        fs_err::hard_link(self.image, self.output)?;
-        Ok(())
-    }
-}
-
-fn private_inputs_dir(temp_root: &Path, output_dir: &Path) -> Result<tempfile::TempDir> {
-    let root = fs_err::canonicalize(temp_root)?;
-    ensure!(
-        !root.starts_with(output_dir),
-        "TMPDIR must not be the output directory or lie under it"
-    );
-    tempfile::Builder::new()
-        .permissions(Permissions::from_mode(0o700))
-        .tempdir_in(&root)
-        .context("staging boot disk inputs in the system temp directory")
-}
-
-fn new_output_path(dir: &Path, requested: &Path) -> Result<PathBuf> {
-    let name = requested.file_name().context("missing output filename")?;
-    let path = requested.as_os_str().as_encoded_bytes();
-    ensure!(path.ends_with(name.as_encoded_bytes()), "expected a file");
-    let output = dir.join(name);
-    match fs_err::symlink_metadata(&output) {
-        Ok(_) => anyhow::bail!("{} already exists", output.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(output),
-        Err(e) => Err(e.into()),
+        self.file.publish()
     }
 }
 
@@ -197,7 +161,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let output = dir.path().join("boot.raw");
         let disk = StagedDisk::new(&output)?;
-        fs_err::write(&disk.image, b"disk")?;
+        fs_err::write(disk.file.image(), b"disk")?;
         fs_err::write(&output, b"existing")?;
         assert!(disk.publish().is_err());
         assert_eq!(fs_err::read(&output)?, b"existing");
@@ -208,7 +172,7 @@ mod tests {
     fn repart_runs_nothing_from_the_output_directory() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let disk = StagedDisk::new(&dir.path().join("boot.raw"))?;
-        let command = repart_command(disk.inputs.path(), &disk.image)?;
+        let command = repart_command(disk.inputs.path(), disk.file.image())?;
         let (_, path) = command
             .get_envs()
             .find(|(name, _)| *name == "PATH")
@@ -219,43 +183,6 @@ mod tests {
                 .unwrap_or(entry)
                 .starts_with(&output_dir));
         }
-        Ok(())
-    }
-
-    #[test]
-    fn refuses_inputs_under_the_output_directory() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let error = StagedDisk::new_with_temp_root(&dir.path().join("boot.raw"), dir.path());
-        assert!(error.is_err_and(|e| e.to_string().contains("TMPDIR")));
-        assert_eq!(fs_err::read_dir(dir.path())?.count(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn refuses_a_tmpdir_symlink_that_resolves_into_the_output_directory() -> Result<()> {
-        let (dir, elsewhere) = (tempfile::tempdir()?, tempfile::tempdir()?);
-        fs_err::create_dir(dir.path().join("sub"))?;
-        let link = elsewhere.path().join("link");
-        std::os::unix::fs::symlink(dir.path().join("sub"), &link)?;
-        let staged = StagedDisk::new_with_temp_root(&dir.path().join("boot.raw"), &link);
-        assert!(staged.is_err_and(|e| e.to_string().contains("TMPDIR")));
-        assert_eq!(fs_err::read_dir(dir.path().join("sub"))?.count(), 0);
-        assert_eq!(fs_err::read_dir(dir.path())?.count(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn stages_inputs_at_the_real_path_of_a_symlinked_tmpdir() -> Result<()> {
-        let (dir, private) = (tempfile::tempdir()?, tempfile::tempdir()?);
-        std::os::unix::fs::symlink(private.path(), dir.path().join("link"))?;
-        let disk =
-            StagedDisk::new_with_temp_root(&dir.path().join("boot.raw"), &dir.path().join("link"))?;
-        let output_dir = fs_err::canonicalize(dir.path())?;
-        assert!(!disk.inputs.path().starts_with(&output_dir));
-        assert!(disk
-            .inputs
-            .path()
-            .starts_with(fs_err::canonicalize(private.path())?));
         Ok(())
     }
 

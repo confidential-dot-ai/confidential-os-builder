@@ -2,6 +2,7 @@ mod boot_disk;
 mod boot_measure;
 mod boot_uki;
 mod rootfs;
+mod staged_output;
 
 use clap::Parser;
 use clap_verbosity_flag::Verbosity;
