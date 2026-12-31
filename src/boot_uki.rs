@@ -1,4 +1,5 @@
 use std::fs::Permissions;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,6 +9,7 @@ use anyhow::{ensure, Context, Result};
 const MEASURED_ROOT: &str = "roothash=measured";
 // x86 COMMAND_LINE_SIZE minus the NUL.
 const KERNEL_COMMAND_LINE_MAX: usize = 2047;
+const TOO_LONG: &str = "leaves no room for roothash=measured";
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -28,7 +30,7 @@ pub(crate) struct Args {
 }
 
 pub(crate) fn run(args: &Args) -> Result<()> {
-    let cmdline = measured_root_cmdline(&fs_err::read_to_string(&args.cmdline_file)?)?;
+    let cmdline = measured_root_cmdline(&read_base_cmdline(&args.cmdline_file)?)?;
     let uki = StagedUki::new(&args.output)?;
     let work = uki.work.path();
     fs_err::copy(args.kernel_dir.join("vmlinuz"), work.join("vmlinuz"))?;
@@ -41,9 +43,24 @@ pub(crate) fn run(args: &Args) -> Result<()> {
     uki.publish()
 }
 
+/// Reads at most one byte more than the longest base line plus its newline.
+fn read_base_cmdline(path: &Path) -> Result<String> {
+    let limit = KERNEL_COMMAND_LINE_MAX - MEASURED_ROOT.len() + 1;
+    let mut bytes = Vec::new();
+    fs_err::File::open(path)?
+        .take(limit as u64)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() < limit, "the base command line {TOO_LONG}");
+    String::from_utf8(bytes).context("the base command line must be one line of printable ASCII")
+}
+
 fn measured_root_cmdline(file: &str) -> Result<String> {
     let base = file.strip_suffix('\n').unwrap_or(file);
     let cmdline = format!("{base} {MEASURED_ROOT}");
+    ensure!(
+        cmdline.len() <= KERNEL_COMMAND_LINE_MAX,
+        "the base command line {TOO_LONG}"
+    );
     #[rustfmt::skip]
     let rules = [
         (base.bytes().all(|b| b == b' ' || b.is_ascii_graphic()), "must be one line of printable ASCII"),
@@ -51,7 +68,6 @@ fn measured_root_cmdline(file: &str) -> Result<String> {
         (base.matches('"').count().is_multiple_of(2), "has an unclosed quote"),
         (!kernel_words(base).iter().any(|word| word == "--"), "must not end kernel parameters with --"),
         (!base.trim().is_empty(), "is empty"),
-        (cmdline.len() <= KERNEL_COMMAND_LINE_MAX, "leaves no room for roothash=measured"),
     ];
     if let Some((_, problem)) = rules.iter().find(|(holds, _)| !holds) {
         anyhow::bail!("the base command line {problem}");
@@ -176,6 +192,26 @@ mod tests {
         for base in rejected {
             assert!(measured_root_cmdline(base).is_err(), "{base:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn checks_length_before_any_other_rule() {
+        let base = "-- ".repeat(KERNEL_COMMAND_LINE_MAX);
+        let error = measured_root_cmdline(&base).unwrap_err().to_string();
+        assert!(error.contains(TOO_LONG), "{error}");
+    }
+
+    #[test]
+    fn reads_a_bounded_prefix_of_the_command_line_file() -> Result<()> {
+        let error = read_base_cmdline(Path::new("/dev/zero"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(TOO_LONG), "{error}");
+        let longest = tempfile::NamedTempFile::new()?;
+        let base = "a".repeat(KERNEL_COMMAND_LINE_MAX - MEASURED_ROOT.len() - 1);
+        fs_err::write(longest.path(), format!("{base}\n"))?;
+        assert_eq!(read_base_cmdline(longest.path())?, format!("{base}\n"));
         Ok(())
     }
 
