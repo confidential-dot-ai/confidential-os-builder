@@ -65,7 +65,10 @@ dependency licenses and advisories (`deny.toml`) — if your change touches
 
 To exercise the root disk builder on Linux, install the build tools listed
 under `confos rootfs` plus `fsck.erofs`, `sfdisk` and `veritysetup`, then run
-`cargo test --bin confos rootfs -- --ignored`.
+`cargo test --bin confos rootfs -- --ignored`. For the boot disk builder,
+install `systemd-repart`, `mkfs.vfat`, mtools and `sfdisk`, then run
+`cargo test --bin confos boot_disk -- --ignored` and
+`cargo test --test boot_disk -- --ignored`.
 
 On Linux, run the cloud-init and writable-state regressions with:
 
@@ -180,6 +183,25 @@ The GPT uses 512-byte sectors:
 | 1 | `confai-root-data` | Read-only EROFS |
 | 2 | `confai-root-verity` | dm-verity superblock and hash tree |
 | 3 | `confai-root-hash` | 64 lowercase ASCII hex bytes of the SHA-256 root hash, then 4,032 zero bytes |
+
+### `confos boot-disk` — build a fixed-size ESP boot disk
+
+```bash
+confos boot-disk --uki <uki.efi> --bootloader <systemd-bootx64.efi> <output.raw>
+```
+
+| Arg / flag | Purpose |
+|---|---|
+| `--uki <PATH>` | Prepared unified kernel image, copied unchanged to `EFI/Linux/uki.efi`. |
+| `--bootloader <PATH>` | systemd-boot EFI binary, copied unchanged to `EFI/BOOT/BOOTX64.EFI`. |
+| `<output.raw>` | New file on a filesystem that supports hard links and executables: the builder runs its sorted `mcopy` script from a staging directory beside the output. That path must not contain `:`. |
+
+The disk is exactly 512 MiB: a GPT with 512-byte sectors and one ESP that
+holds only those two files. The builder runs `/usr/bin/systemd-repart`,
+with only `/usr/bin` and `/usr/sbin` on its search path and no inherited
+environment, to drive `mkfs.vfat` and mtools. Byte-identical builds were checked with systemd 259, dosfstools
+4.2 and mtools 4.0.49. Other versions may give different bytes, so use the
+same tool versions and inputs for repeatable builds.
 
 ### `confos run` — boot a built VM in QEMU
 

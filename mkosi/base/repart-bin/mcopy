@@ -3,8 +3,9 @@
 # in the build host's readdir() order and FAT keeps directory entries in
 # insertion order, so the ESP bytes depend on the build host's filesystem.
 # Walk the tree in sorted order instead, as systemd v262 does (commit
-# f191ca982c, systemd PR #42446). Delete this directory and ExtraSearchPaths=
-# in mkosi.conf once the tools tree ships systemd >= 262.
+# f191ca982c, systemd PR #42446). Delete ExtraSearchPaths= in mkosi.conf once
+# the tools tree ships systemd >= 262. `confos boot-disk` embeds this file and
+# runs the host's systemd-repart, so keep the file until that is >= 262 too.
 #
 # repart runs mtools without PATH, hence the absolute paths.
 set -eu
