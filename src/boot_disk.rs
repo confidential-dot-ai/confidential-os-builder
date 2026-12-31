@@ -232,6 +232,19 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_tmpdir_symlink_that_resolves_into_the_output_directory() -> Result<()> {
+        let (dir, elsewhere) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        fs_err::create_dir(dir.path().join("sub"))?;
+        let link = elsewhere.path().join("link");
+        std::os::unix::fs::symlink(dir.path().join("sub"), &link)?;
+        let staged = StagedDisk::new_with_temp_root(&dir.path().join("boot.raw"), &link);
+        assert!(staged.is_err_and(|e| e.to_string().contains("TMPDIR")));
+        assert_eq!(fs_err::read_dir(dir.path().join("sub"))?.count(), 0);
+        assert_eq!(fs_err::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn stages_inputs_at_the_real_path_of_a_symlinked_tmpdir() -> Result<()> {
         let (dir, private) = (tempfile::tempdir()?, tempfile::tempdir()?);
         std::os::unix::fs::symlink(private.path(), dir.path().join("link"))?;
