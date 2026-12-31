@@ -62,6 +62,8 @@ The build host needs to be a real Linux system with `sudo` and the kernel/userns
 rustfmt (rewriting files in place) and runs clippy over all targets. CI runs both, plus a `cargo deny check` gate for
 dependency licenses and advisories (`deny.toml`) — if your change touches
 `Cargo.toml`/`Cargo.lock`, run that too before opening a PR.
+Each package under `crates/` has its own lock file; test it with
+`cargo nextest run --manifest-path crates/<crate>/Cargo.toml`.
 
 To exercise the root disk builder on Linux, install the build tools listed
 under `confos rootfs` plus `fsck.erofs`, `sfdisk` and `veritysetup`, then run
@@ -75,6 +77,10 @@ boot UKI tests also read `linuxx64.efi.stub` and `systemd-bootx64.efi` from
 `cargo test --test boot_uki -- --ignored`. The GPU overlay tests need `openssl`,
 `cpio` and a kernel `sign-file` (`CONFOS_TEST_SIGN_FILE`, or Linux headers);
 run them with `cargo test --bin confos boot_gpu_overlay -- --ignored`.
+CI runs all of these with
+`cargo nextest run --run-ignored only -E 'not binary(=kernel)'`; the
+`tests/kernel.rs` tests need a kernel build under systemd-nspawn (root) or a
+prebuilt image and run only by hand.
 
 On Linux, run the cloud-init and writable-state regressions with:
 
