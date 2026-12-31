@@ -206,27 +206,35 @@ The GPT uses 512-byte sectors:
 | 2 | `confai-root-verity` | dm-verity superblock and hash tree |
 | 3 | `confai-root-hash` | 64 lowercase ASCII hex bytes of the SHA-256 root hash, then 4,032 zero bytes |
 
-### `confos boot-uki` — build the trust-anchor (`boot-ta`) unified kernel image
+### `confos boot-uki` — build the `boot-ta` or `boot-worker` unified kernel image
 
 ```bash
 confos boot-uki --kernel-dir output/kernel --initrd <initrd> \
     --stub <linuxx64.efi.stub> --cmdline-file <cmdline> <uki.efi>
+confos boot-uki --image boot-worker --kernel-dir output/kernel --initrd <initrd> \
+    --stub <linuxx64.efi.stub> --cmdline-file <cmdline> \
+    --gpu-overlay <overlay.cpio> --module-signing-cert <cert.pem> <uki.efi>
 ```
 
 | Arg / flag | Purpose |
 |---|---|
-| `--kernel-dir <DIR>` | `confos kernel` output with `vmlinuz` and `manifest.json`. The kernel must be built without `--kernel-config-fragment`, so modules stay disabled, and must match the manifest digest. |
-| `--initrd <PATH>` | Prepared initrd, copied unchanged into the UKI. It must accept `roothash=measured`; the current `mkosi/initrd` does not. |
+| `--image <boot-ta\|boot-worker>` | Image to build, `boot-ta` by default. It sets `VARIANT_ID` in `.osrel` and the kernel check: `boot-ta` needs a kernel with modules disabled, `boot-worker` a kernel built with `--module-signing-cert`. |
+| `--kernel-dir <DIR>` | `confos kernel` output with `vmlinuz` and `manifest.json`. `vmlinuz` must match the manifest digest. For `boot-ta`, the kernel must be built without `--kernel-config-fragment`, so modules stay disabled. |
+| `--initrd <PATH>` | Prepared base initrd, copied unchanged to the start of `.initrd`. It must accept `roothash=measured`; the current `mkosi/initrd` does not. |
 | `--stub <PATH>` | systemd-stub EFI binary. |
 | `--cmdline-file <PATH>` | One line of printable ASCII with the base kernel command line. It must not contain `roothash=`, a standalone `--` word or an unclosed quote, and with ` roothash=measured` appended it must fit in 2047 bytes. |
+| `--gpu-overlay <PATH>` | Required for `boot-worker`, refused for `boot-ta`. The `confos boot-gpu-overlay` archive, appended to `.initrd` after the base initrd; the kernel unpacks both. It is packed as given, like `--initrd`. |
+| `--module-signing-cert <PATH>` | Required for `boot-worker`, refused for `boot-ta`. The certificate the kernel was built with: its SHA-256 must equal the manifest's `module_signing_cert_sha256`. No certificate in it may carry the public key of the committed `kernel/module-signing.crt`, whose private key is a shared CI secret. |
 | `<uki.efi>` | New file on a filesystem that supports hard links. The command fails if the path exists. |
 
 The builder runs `/usr/bin/ukify` with `/usr/bin` and `/usr/sbin` as its
 search path, no inherited environment and no `ukify.conf`. `.uname` comes
-from the kernel manifest, and `.osrel` is fixed to `ID=confos` and
-`VARIANT_ID=boot-ta`. The output feeds `confos boot-disk` and
-`confos boot-measure`. Byte-identical builds were checked with ukify 259;
-other ukify or stub versions may give different bytes.
+from the kernel manifest, and `.osrel` is `ID=confos` with
+`VARIANT_ID=boot-ta` or `VARIANT_ID=boot-worker`. The output feeds
+`confos boot-disk` and `confos boot-measure`. Byte-identical builds were
+checked with ukify 259; other ukify or stub versions may give different bytes.
+The `boot-worker` check does not show that the kernel enforces module
+signatures; that comes from its configuration.
 
 ### `confos boot-gpu-overlay` — sign the NVIDIA modules for the boot-worker initrd
 
