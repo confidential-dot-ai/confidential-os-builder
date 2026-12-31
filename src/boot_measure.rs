@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 
+use crate::staged_output::StagedDir;
+
 const UKI_PATH_IN_BOOT_DISK: &str = "EFI/Linux/uki.efi";
 
 #[derive(clap::Args)]
@@ -44,19 +46,16 @@ struct SnpLaunchMeasurements {
 
 pub(crate) fn run(args: &Args) -> Result<()> {
     let smp = ascending_vcpu_counts(&args.smp)?;
-    let output = StagedOutput::new(&args.output)?;
+    let output = StagedDir::new(&args.output)?;
     let boot_disk = fs_err::read(&args.boot_disk)?;
     let tdx_firmware = fs_err::read(&args.tdx_firmware)?;
     let snp_firmware = fs_err::read(&args.snp_firmware)?;
     let uki = tdx_measure::esp::read_esp_file(&boot_disk, UKI_PATH_IN_BOOT_DISK)
         .with_context(|| format!("reading {UKI_PATH_IN_BOOT_DISK} from the boot disk"))?;
     let tdx = predict_tdx(&tdx_firmware, &uki, &boot_disk)?;
-    let snp = write_snp_igvms(&snp_firmware, &uki, &smp, output.staging.path())?;
+    let snp = write_snp_igvms(&snp_firmware, &uki, &smp, output.work())?;
     let measurements = serde_json::to_vec_pretty(&LaunchMeasurements { tdx, snp })?;
-    fs_err::write(
-        output.staging.path().join("measurements.json"),
-        measurements,
-    )?;
+    fs_err::write(output.work().join("measurements.json"), measurements)?;
     output.publish()
 }
 
@@ -95,53 +94,6 @@ fn write_snp_igvms(
     Ok(SnpLaunchMeasurements { measurements })
 }
 
-/// The new output directory, claimed empty at the start and removed again unless published.
-struct OutputClaim {
-    path: PathBuf,
-    published: bool,
-}
-
-impl Drop for OutputClaim {
-    fn drop(&mut self) {
-        if !self.published {
-            let _ = std::fs::remove_dir(&self.path);
-        }
-    }
-}
-
-struct StagedOutput {
-    claim: OutputClaim,
-    staging: tempfile::TempDir,
-}
-
-impl StagedOutput {
-    fn new(requested: &Path) -> Result<Self> {
-        let name = requested
-            .file_name()
-            .context("output needs a directory name")?;
-        let parent = requested
-            .parent()
-            .context("output needs a parent directory")?;
-        let parent = fs_err::canonicalize(Path::new(".").join(parent))?;
-        let path = parent.join(name);
-        fs_err::create_dir(&path)?;
-        let claim = OutputClaim {
-            path,
-            published: false,
-        };
-        let staging = tempfile::tempdir_in(&parent)?;
-        Ok(Self { claim, staging })
-    }
-
-    fn publish(mut self) -> Result<()> {
-        let mode = fs_err::metadata(&self.claim.path)?.permissions();
-        fs_err::set_permissions(self.staging.path(), mode)?;
-        fs_err::rename(self.staging.path(), &self.claim.path)?;
-        self.claim.published = true;
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,63 +105,6 @@ mod tests {
         assert_eq!(ascending_vcpu_counts(&[8, 2, 4])?, [2, 4, 8]);
         assert!(ascending_vcpu_counts(&[2, 0]).is_err());
         assert!(ascending_vcpu_counts(&[2, 4, 2]).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn refuses_any_existing_output_path() -> Result<()> {
-        let parent = tempfile::tempdir()?;
-        let file = parent.path().join("file");
-        fs_err::write(&file, b"existing")?;
-        let empty_dir = parent.path().join("dir");
-        fs_err::create_dir(&empty_dir)?;
-        let dangling = parent.path().join("dangling");
-        std::os::unix::fs::symlink("missing", &dangling)?;
-        assert!(StagedOutput::new(&file).is_err());
-        assert!(StagedOutput::new(&empty_dir).is_err());
-        assert!(StagedOutput::new(&dangling).is_err());
-        assert_eq!(fs_err::read_dir(parent.path())?.count(), 3);
-        assert!(empty_dir.is_dir());
-        Ok(())
-    }
-
-    #[test]
-    fn claim_blocks_other_writers_and_vanishes_on_failure() -> Result<()> {
-        let parent = tempfile::tempdir()?;
-        let output = parent.path().join("launch");
-        let staged = StagedOutput::new(&output)?;
-        assert!(fs_err::create_dir(&output).is_err());
-        drop(staged);
-        assert_eq!(fs_err::read_dir(parent.path())?.count(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn keeps_files_another_writer_put_in_the_claim() -> Result<()> {
-        let parent = tempfile::tempdir()?;
-        let output = parent.path().join("launch");
-        let staged = StagedOutput::new(&output)?;
-        fs_err::write(staged.staging.path().join("measurements.json"), b"new")?;
-        fs_err::write(output.join("measurements.json"), b"existing")?;
-        assert!(staged.publish().is_err());
-        assert_eq!(fs_err::read(output.join("measurements.json"))?, b"existing");
-        Ok(())
-    }
-
-    #[test]
-    fn publishes_with_plain_mkdir_mode() -> Result<()> {
-        let parent = tempfile::tempdir()?;
-        let plain = parent.path().join("plain");
-        fs_err::create_dir(&plain)?;
-        let output = parent.path().join("launch");
-        let staged = StagedOutput::new(&output)?;
-        fs_err::write(staged.staging.path().join("measurements.json"), b"{}")?;
-        staged.publish()?;
-        assert_eq!(
-            fs_err::metadata(&output)?.permissions(),
-            fs_err::metadata(&plain)?.permissions()
-        );
-        assert_eq!(fs_err::read_dir(parent.path())?.count(), 2);
         Ok(())
     }
 

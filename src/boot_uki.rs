@@ -1,10 +1,10 @@
-use std::fs::Permissions;
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{ensure, Context, Result};
+
+use crate::staged_output::{OutputPath, StagedFile};
 
 const MEASURED_ROOT: &str = "roothash=measured";
 // x86 COMMAND_LINE_SIZE minus the NUL.
@@ -31,8 +31,8 @@ pub(crate) struct Args {
 
 pub(crate) fn run(args: &Args) -> Result<()> {
     let cmdline = measured_root_cmdline(&read_base_cmdline(&args.cmdline_file)?)?;
-    let uki = StagedUki::new(&args.output)?;
-    let work = uki.work.path();
+    let uki = staged_uki(&args.output)?;
+    let work = uki.work();
     fs_err::copy(args.kernel_dir.join("vmlinuz"), work.join("vmlinuz"))?;
     let kernel_version = kernel_version_if_modules_off(&args.kernel_dir, &work.join("vmlinuz"))?;
     fs_err::copy(&args.initrd, work.join("initrd"))?;
@@ -128,45 +128,8 @@ fn run_ukify(mut command: Command) -> Result<()> {
     Ok(())
 }
 
-struct StagedUki {
-    work: tempfile::TempDir,
-    image: PathBuf,
-    output: PathBuf,
-}
-
-impl StagedUki {
-    fn new(requested: &Path) -> Result<Self> {
-        let parent = requested.parent().context("missing output directory")?;
-        let dir = fs_err::canonicalize(Path::new(".").join(parent))?;
-        let output = new_output_path(&dir, requested)?;
-        let work = tempfile::Builder::new()
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir_in(&dir)
-            .with_context(|| format!("staging UKI in {}", dir.display()))?;
-        let image = work.path().join("uki.efi");
-        Ok(Self {
-            work,
-            image,
-            output,
-        })
-    }
-
-    fn publish(self) -> Result<()> {
-        fs_err::hard_link(self.image, self.output)?;
-        Ok(())
-    }
-}
-
-fn new_output_path(dir: &Path, requested: &Path) -> Result<PathBuf> {
-    let name = requested.file_name().context("missing output filename")?;
-    let path = requested.as_os_str().as_encoded_bytes();
-    ensure!(path.ends_with(name.as_encoded_bytes()), "expected a file");
-    let output = dir.join(name);
-    match fs_err::symlink_metadata(&output) {
-        Ok(_) => anyhow::bail!("{} already exists", output.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(output),
-        Err(e) => Err(e.into()),
-    }
+fn staged_uki(requested: &Path) -> Result<StagedFile> {
+    StagedFile::new(&OutputPath::resolve(requested)?, "uki.efi", "UKI")
 }
 
 #[cfg(test)]
@@ -286,8 +249,8 @@ mod tests {
     fn publish_fails_on_an_output_created_after_staging() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let output = dir.path().join("uki.efi");
-        let uki = StagedUki::new(&output)?;
-        fs_err::write(&uki.image, b"uki")?;
+        let uki = staged_uki(&output)?;
+        fs_err::write(uki.image(), b"uki")?;
         fs_err::write(&output, b"existing")?;
         assert!(uki.publish().is_err());
         assert_eq!(fs_err::read(&output)?, b"existing");

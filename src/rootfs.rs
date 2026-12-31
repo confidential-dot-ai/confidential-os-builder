@@ -1,10 +1,12 @@
-use std::fs::{OpenOptions, Permissions};
-use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::fs::OpenOptions;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
+
+use crate::staged_output::{OutputPath, StagedFile};
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -17,54 +19,21 @@ pub(crate) struct Args {
 pub(crate) fn run(args: &Args) -> Result<()> {
     let tree = fs_err::canonicalize(&args.tree)?;
     ensure!(tree.is_dir(), "{} is not a directory", tree.display());
-    let disk = StagedDisk::new(&tree, &args.output)?;
-    write_definitions(disk.work.path())?;
-    let report = repart(&tree, &disk.image, disk.work.path())?;
+    let disk = staged_disk(&tree, &args.output)?;
+    write_definitions(disk.work())?;
+    let report = repart(&tree, disk.image(), disk.work())?;
     let partitions = serde_json::from_slice(&report).context("invalid systemd-repart report")?;
-    write_root_hash(&disk.image, partitions).context("writing confai-root-hash")?;
+    write_root_hash(disk.image(), partitions).context("writing confai-root-hash")?;
     disk.publish()
 }
 
-struct StagedDisk {
-    work: tempfile::TempDir,
-    image: PathBuf,
-    output: PathBuf,
-}
-
-impl StagedDisk {
-    fn new(tree: &Path, requested: &Path) -> Result<Self> {
-        let parent = requested.parent().context("missing output directory")?;
-        let dir = fs_err::canonicalize(Path::new(".").join(parent))?;
-        ensure!(!dir.starts_with(tree), "output must be outside the tree");
-        let output = new_output_path(&dir, requested)?;
-        let work = tempfile::Builder::new()
-            .permissions(Permissions::from_mode(0o700))
-            .tempdir_in(&dir)
-            .with_context(|| format!("staging root disk in {}", dir.display()))?;
-        let image = work.path().join("rootfs.raw");
-        Ok(Self {
-            work,
-            image,
-            output,
-        })
-    }
-
-    fn publish(self) -> Result<()> {
-        fs_err::hard_link(self.image, self.output)?;
-        Ok(())
-    }
-}
-
-fn new_output_path(dir: &Path, requested: &Path) -> Result<PathBuf> {
-    let name = requested.file_name().context("missing output filename")?;
-    let path = requested.as_os_str().as_encoded_bytes();
-    ensure!(path.ends_with(name.as_encoded_bytes()), "expected a file");
-    let output = dir.join(name);
-    match fs_err::symlink_metadata(&output) {
-        Ok(_) => anyhow::bail!("{} already exists", output.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(output),
-        Err(e) => Err(e.into()),
-    }
+fn staged_disk(tree: &Path, requested: &Path) -> Result<StagedFile> {
+    let output = OutputPath::resolve(requested)?;
+    ensure!(
+        !output.dir().starts_with(tree),
+        "output must be outside the tree"
+    );
+    StagedFile::new(&output, "rootfs.raw", "root disk")
 }
 
 fn write_definitions(dir: &Path) -> Result<()> {
@@ -275,51 +244,19 @@ mod tests {
         fs_err::create_dir(&tree)?;
         let alias = work.path().join("alias");
         std::os::unix::fs::symlink(&tree, &alias)?;
-        assert!(StagedDisk::new(&tree.canonicalize()?, &alias.join("disk.raw")).is_err());
+        assert!(staged_disk(&tree.canonicalize()?, &alias.join("disk.raw")).is_err());
         Ok(())
     }
 
     #[test]
-    fn publishes_to_original_directory_after_symlink_redirect() -> Result<()> {
-        let work = tempfile::tempdir()?;
-        let tree = work.path().join("tree");
-        fs_err::create_dir(&tree)?;
-        let alias = work.path().join("alias");
-        std::os::unix::fs::symlink(work.path(), &alias)?;
-        let disk = StagedDisk::new(&tree.canonicalize()?, &alias.join("disk.raw"))?;
-        fs_err::remove_file(&alias)?;
-        std::os::unix::fs::symlink(&tree, &alias)?;
-        fs_err::write(&disk.image, b"disk")?;
-        disk.publish()?;
-        assert_eq!(fs_err::read(work.path().join("disk.raw"))?, b"disk");
-        assert!(!tree.join("disk.raw").try_exists()?);
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_occupied_destinations_before_staging() -> Result<()> {
+    fn checks_the_tree_before_an_existing_output() -> Result<()> {
         let tree = tempfile::tempdir()?;
-        let dir = tempfile::tempdir()?;
-        let output = dir.path().join("disk.raw");
-        assert!(StagedDisk::new(tree.path(), &dir.path().join("disk.raw/")).is_err());
+        let output = tree.path().join("disk.raw");
         fs_err::write(&output, b"existing")?;
-        assert!(StagedDisk::new(tree.path(), &output).is_err());
-        let dangling = dir.path().join("dangling");
-        std::os::unix::fs::symlink("missing", &dangling)?;
-        assert!(StagedDisk::new(tree.path(), &dangling).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn preserves_output_created_after_staging() -> Result<()> {
-        let tree = tempfile::tempdir()?;
-        let dir = tempfile::tempdir()?;
-        let output = dir.path().join("disk.raw");
-        let disk = StagedDisk::new(tree.path(), &output)?;
-        fs_err::write(&disk.image, b"disk")?;
-        fs_err::write(&output, b"existing")?;
-        assert!(disk.publish().is_err());
-        assert_eq!(fs_err::read(&output)?, b"existing");
+        let error = staged_disk(&tree.path().canonicalize()?, &output)
+            .err()
+            .context("an output inside the tree must be refused")?;
+        assert!(error.to_string().contains("outside the tree"), "{error}");
         Ok(())
     }
 }
