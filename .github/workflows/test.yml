@@ -234,6 +234,35 @@ jobs:
               with:
                 tool: nextest
             - run: ./bin/test
+            - name: Run crate tests
+              if: ${{ !cancelled() }}
+              run: |
+                  status=0
+                  for manifest in crates/*/Cargo.toml; do
+                      cargo nextest run --locked --no-fail-fast --manifest-path "$manifest" || status=1
+                  done
+                  exit "$status"
+
+    ignored-tests:
+        name: Run ignored tests that need Linux build tools
+        # host-deps pins apt to this runner's codename in the snapshot; keep it resolute.
+        runs-on: ubuntu-26.04
+        timeout-minutes: 30
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+            - uses: taiki-e/install-action@9534c84618278caac52cb373bb164ed464dbd8af # v2.87.11
+              with:
+                  tool: nextest
+            - name: Install the disk, UKI and module-signing tools
+              uses: ./.github/actions/host-deps
+              with:
+                  packages: systemd-ukify systemd-boot-efi systemd-repart dosfstools mtools erofs-utils fdisk cryptsetup-bin cpio linux-headers-generic
+            - name: Run ignored tests
+              # kernel.rs needs nspawn (root) or a prebuilt image.
+              run: cargo nextest run --locked --no-fail-fast --run-ignored only -E 'not binary(=kernel)'
 
     build:
         name: Build Confidential OS Builder

@@ -18,8 +18,9 @@ requirements (real Linux, sudo, user namespaces) apply to development too.
   Only needed when you've touched `Cargo.toml`/`Cargo.lock`, but CI gates
   on it either way.
 
-CI runs `bin/test` on Linux (x86 and arm) and macOS, and `bin/lint`,
-`cargo deny check`, and a release build on Linux.
+CI runs `bin/test` and each `crates/*` package's tests on Linux (x86 and
+arm) and macOS, the ignored tests that need Linux build tools on Linux x86,
+and `bin/lint`, `cargo deny check`, and a release build on Linux.
 
 Image-building integration tests need the mkosi host capabilities described
 in the README; the pure-Rust unit tests run anywhere.
