@@ -18,12 +18,61 @@
 //! variable store is fresh and no Boot#### entry points elsewhere).
 
 use std::io::Cursor;
+use std::ops::Range;
 
 use anyhow::{bail, Context, Result};
 
 /// Path to the UEFI removable-media fallback bootloader inside the ESP.
 /// Same path mkosi uses when it lays down systemd-boot.
 pub const FALLBACK_BOOTLOADER_PATH: &str = "EFI/BOOT/BOOTX64.EFI";
+
+// EFI System Partition GUID per the UEFI spec, little-endian on disk.
+const ESP_GUID: [u8; 16] = [
+    0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
+];
+
+const LBA_SIZE: usize = 512;
+
+fn lba_offset(lba: u64) -> Option<usize> {
+    usize::try_from(lba).ok()?.checked_mul(LBA_SIZE)
+}
+
+fn entry_range(entries_off: usize, index: usize, size: usize) -> Option<Range<usize>> {
+    let off = index.checked_mul(size)?.checked_add(entries_off)?;
+    Some(off..off.checked_add(size)?)
+}
+
+/// `None` once the entry lies past the disk's end.
+fn partition_entry(
+    disk: &[u8],
+    entries_off: usize,
+    index: usize,
+    size: usize,
+) -> Result<Option<&[u8]>> {
+    let range =
+        entry_range(entries_off, index, size).context("GPT partition entry offset overflows")?;
+    Ok(disk.get(range))
+}
+
+fn esp_bytes(disk: &[u8], first_lba: u64, last_lba: u64) -> Result<&[u8]> {
+    if first_lba > last_lba {
+        bail!("GPT claims ESP starts at LBA {first_lba}, after its last LBA {last_lba}");
+    }
+    let start = lba_offset(first_lba).context("ESP first LBA is out of range")?;
+    let end = last_lba
+        .checked_add(1)
+        .and_then(lba_offset)
+        .context("ESP last LBA is out of range")?;
+    if end > disk.len() {
+        bail!(
+            "GPT claims ESP runs to byte {} but disk image is only {} bytes",
+            end,
+            disk.len()
+        );
+    }
+    disk.get(start..end)
+        .context("ESP range lies outside the disk image")
+}
 
 /// Read a file out of the ESP partition embedded in a raw disk image.
 ///
@@ -65,22 +114,15 @@ pub fn read_esp_file(disk: &[u8], path: &str) -> Result<Vec<u8>> {
         );
     }
 
-    // EFI System Partition GUID per the UEFI spec, little-endian on disk.
-    const ESP_GUID: [u8; 16] = [
-        0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9,
-        0x3b,
-    ];
-
-    let entries_off = (partition_entry_lba as usize) * 512;
+    let entries_off =
+        lba_offset(partition_entry_lba).context("GPT partition entry LBA is out of range")?;
     let entry_size = entry_size as usize;
     let mut esp_first_lba: Option<u64> = None;
     let mut esp_last_lba: Option<u64> = None;
     for i in 0..(num_entries as usize) {
-        let off = entries_off + i * entry_size;
-        if off + entry_size > disk.len() {
+        let Some(entry) = partition_entry(disk, entries_off, i, entry_size)? else {
             break;
-        }
-        let entry = &disk[off..off + entry_size];
+        };
         if entry[0..16] != ESP_GUID {
             continue;
         }
@@ -101,16 +143,7 @@ pub fn read_esp_file(disk: &[u8], path: &str) -> Result<Vec<u8>> {
         _ => bail!("no ESP partition found in the disk image's GPT"),
     };
 
-    let start = first_lba as usize * 512;
-    let end = (last_lba + 1) as usize * 512;
-    if end > disk.len() {
-        bail!(
-            "GPT claims ESP runs to byte {} but disk image is only {} bytes",
-            end,
-            disk.len()
-        );
-    }
-    let esp_slice = &disk[start..end];
+    let esp_slice = esp_bytes(disk, first_lba, last_lba)?;
 
     // fatfs wants a Read + Write + Seek. Vec<u8> over the ESP slice gives
     // us all three; nothing here writes, but the trait bound requires it.
@@ -140,4 +173,113 @@ pub fn read_esp_file(disk: &[u8], path: &str) -> Result<Vec<u8>> {
     file.read_to_end(&mut bytes)
         .with_context(|| format!("reading ESP file {path:?}"))?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Write};
+
+    use super::*;
+
+    const HEADER: usize = 512;
+    const ENTRIES: usize = 2 * 512;
+
+    fn disk_with_esp(entries_lba: u64, first_lba: u64, last_lba: u64) -> Vec<u8> {
+        let mut disk = vec![0; 64 * 512];
+        disk[HEADER..HEADER + 8].copy_from_slice(b"EFI PART");
+        disk[HEADER + 72..HEADER + 80].copy_from_slice(&entries_lba.to_le_bytes());
+        disk[HEADER + 80..HEADER + 84].copy_from_slice(&1u32.to_le_bytes());
+        disk[HEADER + 84..HEADER + 88].copy_from_slice(&128u32.to_le_bytes());
+        write_esp_entry(&mut disk, 0, first_lba, last_lba);
+        disk
+    }
+
+    fn write_esp_entry(disk: &mut [u8], index: usize, first_lba: u64, last_lba: u64) {
+        let entry = ENTRIES + index * 128;
+        disk[entry..entry + 16].copy_from_slice(&ESP_GUID);
+        disk[entry + 32..entry + 40].copy_from_slice(&first_lba.to_le_bytes());
+        disk[entry + 40..entry + 48].copy_from_slice(&last_lba.to_le_bytes());
+    }
+
+    fn read_error(entries_lba: u64, first_lba: u64, last_lba: u64) -> String {
+        let disk = disk_with_esp(entries_lba, first_lba, last_lba);
+        let error = read_esp_file(&disk, FALLBACK_BOOTLOADER_PATH).unwrap_err();
+        format!("{error:#}")
+    }
+
+    fn fat_volume_with_bootloader(sectors: usize) -> Vec<u8> {
+        let mut volume = Cursor::new(vec![0; sectors * 512]);
+        fatfs::format_volume(&mut volume, fatfs::FormatVolumeOptions::new()).unwrap();
+        {
+            let fs = fatfs::FileSystem::new(&mut volume, fatfs::FsOptions::new()).unwrap();
+            let efi = fs.root_dir().create_dir("EFI").unwrap();
+            let mut file = efi
+                .create_dir("BOOT")
+                .unwrap()
+                .create_file("BOOTX64.EFI")
+                .unwrap();
+            file.write_all(b"bootloader").unwrap();
+        }
+        volume.into_inner()
+    }
+
+    #[test]
+    fn reads_the_file_from_an_esp_after_another_partition() {
+        let volume = fat_volume_with_bootloader(2048);
+        let mut disk = disk_with_esp(2, 0, 0);
+        disk[ENTRIES..ENTRIES + 16].copy_from_slice(&[0x11; 16]);
+        disk[HEADER + 80..HEADER + 84].copy_from_slice(&2u32.to_le_bytes());
+        write_esp_entry(&mut disk, 1, 64, 64 + 2048 - 1);
+        disk.extend_from_slice(&volume);
+        assert_eq!(
+            read_esp_file(&disk, FALLBACK_BOOTLOADER_PATH).unwrap(),
+            b"bootloader"
+        );
+    }
+
+    #[test]
+    fn reaches_the_filesystem_for_a_range_inside_the_disk() {
+        assert!(read_error(2, 34, 63).contains("opening FAT32 filesystem"));
+    }
+
+    #[test]
+    fn refuses_an_esp_that_runs_past_the_disk() {
+        assert!(read_error(2, 34, 64).contains("disk image is only"));
+    }
+
+    #[test]
+    fn refuses_an_esp_that_starts_after_it_ends() {
+        assert!(read_error(2, 40, 34).contains("after its last LBA"));
+        assert!(read_error(2, 35, 34).contains("after its last LBA"));
+    }
+
+    #[test]
+    fn refuses_a_last_lba_whose_successor_overflows() {
+        assert!(read_error(2, 34, u64::MAX).contains("last LBA is out of range"));
+    }
+
+    #[test]
+    fn refuses_a_first_lba_beyond_any_byte_offset() {
+        assert!(read_error(2, 1 << 60, 1 << 60).contains("first LBA is out of range"));
+    }
+
+    #[test]
+    fn refuses_a_last_lba_beyond_any_byte_offset() {
+        assert!(read_error(2, 34, 1 << 60).contains("last LBA is out of range"));
+    }
+
+    #[test]
+    fn refuses_a_partition_entry_that_wraps_the_address_space() {
+        let mut disk = disk_with_esp((usize::MAX / 512) as u64, 34, 63);
+        disk[HEADER + 84..HEADER + 88].copy_from_slice(&1024u32.to_le_bytes());
+        let error = read_esp_file(&disk, FALLBACK_BOOTLOADER_PATH).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("partition entry offset overflows"));
+    }
+
+    #[test]
+    fn refuses_a_partition_entry_lba_beyond_any_byte_offset() {
+        assert!(read_error(1 << 60, 34, 63).contains("partition entry LBA is out of range"));
+    }
 }
