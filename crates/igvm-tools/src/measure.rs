@@ -343,3 +343,10 @@ pub fn measure_snp(igvm: &IgvmFile, verbose: bool) -> Result<MeasureResult, Stri
         vmsa_count,
     })
 }
+
+/// Parse serialized IGVM bytes and measure them with [`measure_snp`].
+/// Panics on some malformed headers inside the `igvm` parser; pass only build output.
+pub fn measure_snp_bytes(igvm: &[u8], verbose: bool) -> Result<MeasureResult, String> {
+    let igvm = IgvmFile::new_from_binary(igvm, None).map_err(|e| format!("parse igvm: {e}"))?;
+    measure_snp(&igvm, verbose)
+}

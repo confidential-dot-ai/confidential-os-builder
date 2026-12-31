@@ -1,5 +1,6 @@
 use igvm_tools::measure;
 use igvm_tools::x86regs::real_mode_regs_at;
+use igvm_tools::{build, BootMode, BuildConfig, Platform};
 
 /// Helper: create an SNP platform header with compat mask 1.
 fn snp_platforms() -> Vec<igvm::IgvmPlatformHeader> {
@@ -210,4 +211,38 @@ fn no_snp_platform_returns_error() {
 
     assert!(result.is_err());
     assert!(result.unwrap_err().contains("SEV_SNP"));
+}
+
+/// A built file's bytes measure to the digest the build reports.
+#[test]
+fn built_file_measures_to_its_reported_digest() {
+    let built = build(&snp_build_config(&[0u8; 2 << 20])).unwrap();
+    let measured = measure::measure_snp_bytes(&built.igvm_bytes, false).unwrap();
+    assert_eq!(built.measurement.vmsa_count, 1);
+    assert_eq!(measured.launch_digest, built.measurement.launch_digest);
+}
+
+#[test]
+fn refuses_a_truncated_file() {
+    let built = build(&snp_build_config(&[0u8; 2 << 20])).unwrap();
+    let truncated = &built.igvm_bytes[..built.igvm_bytes.len() - 1];
+    let error = measure::measure_snp_bytes(truncated, false).unwrap_err();
+    assert!(error.contains("parse igvm"), "{error}");
+}
+
+fn snp_build_config(firmware: &[u8]) -> BuildConfig<'_> {
+    BuildConfig {
+        firmware,
+        vars: None,
+        kernel: None,
+        shim: None,
+        pk: None,
+        kek: None,
+        db: None,
+        dbx: None,
+        platform: Platform::Snp,
+        boot_mode: BootMode::Real16,
+        smp: 1,
+        verbose: false,
+    }
 }
