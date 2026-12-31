@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "hex256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+    "hex384": {"type": "string", "pattern": "^[0-9a-f]{96}$", "maxLength": 96},
+    "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$", "maxLength": 71},
+    "b64": {
+      "type": "string",
+      "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/][AQgw]==|[A-Za-z0-9+/]{2}[AEIMQUYcgkosw048]=)?$",
+      "not": {"pattern": "\\n"},
+      "minLength": 4
+    },
+    "b64url": {
+      "type": "string",
+      "pattern": "^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-][AQgw]|[A-Za-z0-9_-]{2}[AEIMQUYcgkosw048])?$",
+      "not": {"pattern": "\\n"},
+      "minLength": 2
+    },
+    "https": {
+      "type": "string",
+      "pattern": "^https://(?:\\[[a-fA-F0-9:.]+\\]|[a-zA-Z0-9.-]+)(?::[0-9]{1,5})?(?:[/?#][^\\s\\\\]*)?$",
+      "not": {"pattern": "\\n"},
+      "format": "uri"
+    },
+    "timestamp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])[Tt](?:[01][0-9]|2[0-3]):[0-5][0-9]:(?:[0-5][0-9]|60)(?:\\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])$",
+      "not": {"pattern": "\\n"},
+      "format": "date-time"
+    },
+    "platform": {"enum": ["tdx", "snp"]},
+    "bootTuple": {"oneOf": [
+      {
+        "type": "object",
+        "required": ["tdx"],
+        "properties": {
+          "tdx": {
+            "type": "object",
+            "required": ["mrtd", "rtmr1", "rtmr2"],
+            "properties": {
+              "mrtd": {"$ref": "#/$defs/hex384"},
+              "rtmr1": {"$ref": "#/$defs/hex384"},
+              "rtmr2": {"$ref": "#/$defs/hex384"}
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      {
+        "type": "object",
+        "required": ["snp"],
+        "properties": {
+          "snp": {
+            "type": "object",
+            "required": ["measurement"],
+            "properties": {"measurement": {"$ref": "#/$defs/hex384"}},
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      }
+    ]},
+    "manifestRef": {
+      "type": "object",
+      "required": ["url", "sha256"],
+      "properties": {"url": {"$ref": "#/$defs/https"}, "sha256": {"$ref": "#/$defs/sha256"}},
+      "additionalProperties": false
+    },
+    "publicKey": {
+      "type": "string",
+      "pattern": "^-----BEGIN PUBLIC KEY-----\\r?\\n(?:[A-Za-z0-9+/]+\\r?\\n)*[A-Za-z0-9+/]+={0,2}\\r?\\n-----END PUBLIC KEY-----(?:\\r?\\n)?$",
+      "not": {"pattern": "\\n\\n"}
+    },
+    "source": {
+      "type": "object",
+      "required": ["repo", "commit"],
+      "properties": {
+        "repo": {"type": "string", "pattern": "^[^\\s/]+(?:/[^\\s/]+)+$", "not": {"pattern": "\\n"}},
+        "commit": {"type": "string", "pattern": "^[0-9a-f]{40}$", "maxLength": 40}
+      },
+      "additionalProperties": false
+    },
+    "uint": {"type": "integer", "minimum": 0, "maximum": 9007199254740991}
+  }
+}
