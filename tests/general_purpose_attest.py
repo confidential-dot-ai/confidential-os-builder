@@ -253,6 +253,16 @@ class ProfileTests(unittest.TestCase):
                 self.assertIn(attestation.get("tdx_quote_method", "auto"), {"auto", "vsock", "configfs"})
                 self.assertLessEqual({p.lower() for p in attestation.get("platforms", [])}, platforms)
 
+    def test_attestation_units_carry_the_sandbox(self):
+        shared = ["RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_VSOCK", "NoNewPrivileges=yes",
+                  "ProtectHome=yes", "PrivateTmp=yes", "LockPersonality=yes", "RestrictRealtime=yes"]
+        sandboxes = {"attest": shared + ["CapabilityBoundingSet=CAP_CHOWN"], "attest-gpu": shared}
+        for profile, sandbox in sandboxes.items():
+            with self.subTest(profile=profile):
+                unit = (PROFILES / profile / "mkosi.extra/etc/systemd/system/attestation-api.service").read_text()
+                service = unit.split("[Service]", 1)[1].split("[Install]", 1)[0].splitlines()
+                self.assertLessEqual(set(sandbox), set(service))
+
     def test_a_config_that_binds_elsewhere_stops_the_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "etc/attestation-api/config.toml"
