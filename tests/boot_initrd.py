@@ -37,7 +37,10 @@ INOTIFY_IN_OPEN = 0x20
 SHIM_FILES = ("/veritysetup-calls", "/mount-calls", "/veritysetup-fails", "/run-mount-fails", "/erofs-mount-fails",
               "/run-move-fails", "/scratch-calls", "/scratch-key-size-and-sha256", "/cryptsetup-fails", "/mkfs-fails",
               "/state-mount-fails", "/scratch-key-removal-fails", "/overlay-mount-fails",
-              "/vdb-serial-after-veritysetup")
+              "/vdb-serial-after-veritysetup", "/uname-r-output", "/gpu-modules-tmpfs-fails",
+              "/gpu-firmware-tmpfs-fails", "/gpu-modules-copy-fails", "/gpu-firmware-copy-fails",
+              "/gpu-modules-bind-fails", "/gpu-firmware-bind-fails", "/gpu-modules-read-only-fails",
+              "/gpu-firmware-read-only-fails")
 BOOT_TIMEOUT_SECONDS = 60
 ROOT_HASH_LEAK_PROBE_CHARS = 16
 HOSTILE_BASH_ENV = Path("/tmp/hostile-bash-env")
@@ -84,6 +87,24 @@ MOUNTS_UP_TO_THE_VERITY_ROOT = [
     "-t tmpfs tmpfs /run -o mode=0755,size=20%,nr_inodes=800k,strictatime,nosuid,nodev",
     "-t erofs -o ro /dev/mapper/root /sysroot",
 ]
+UNAME_R_OUTPUT = Path("/uname-r-output")
+RUNNING_KERNEL = "6.18.62"
+OTHER_KERNEL = "6.18.63"
+FIRMWARE_VERSION = "580.95.05"
+GPU_OVERLAY = Path("/confai-gpu")
+GPU_OVERLAY_MODULES = GPU_OVERLAY / "modules" / RUNNING_KERNEL / "extra"
+GPU_OVERLAY_FIRMWARE = GPU_OVERLAY / "firmware" / "nvidia"
+GPU_MODULES_MOUNTPOINT = f"usr/lib/modules/{RUNNING_KERNEL}/extra"
+GPU_FIRMWARE_MOUNTPOINT = "usr/lib/firmware/nvidia"
+GPU_MODULES_TARGET = Path("/sysroot", GPU_MODULES_MOUNTPOINT)
+GPU_FIRMWARE_TARGET = Path("/sysroot", GPU_FIRMWARE_MOUNTPOINT)
+GPU_FILES = (
+    GPU_OVERLAY_MODULES / "nvidia.ko",
+    GPU_OVERLAY_MODULES / "nvidia-uvm.ko",
+    GPU_OVERLAY_FIRMWARE / FIRMWARE_VERSION / "gsp_ga10x.bin",
+    GPU_OVERLAY_FIRMWARE / FIRMWARE_VERSION / "gsp_tu10x.bin",
+)
+READ_ONLY_NOSUID_NODEV_FLAGS = os.ST_RDONLY | os.ST_NOSUID | os.ST_NODEV
 
 
 def scratch_calls(disk):
@@ -101,6 +122,96 @@ def overlay_mount_call(index, path):
 
 def overlay_mount_calls(*paths):
     return [overlay_mount_call(index, path) for index, path in enumerate(paths, start=1)]
+
+
+def gpu_mount_calls(target):
+    return [
+        f"-t tmpfs -o mode=0755,nosuid,nodev tmpfs {target}",
+        f"--bind {target} {target}",
+        f"-o remount,bind,ro,nosuid,nodev {target}",
+    ]
+
+
+def gpu_file_contents(name):
+    return f"{name} from the GPU overlay\n".encode()
+
+
+def mounts_up_to_the_state_overlays():
+    return [
+        *MOUNTS_UP_TO_THE_VERITY_ROOT,
+        "-t ext4 /dev/mapper/scratch /state",
+        *overlay_mount_calls(*BASE_IMAGE_STATE_PATHS),
+    ]
+
+
+def give_every_gpu_overlay_directory_mode_0755():
+    for directory, _, _ in os.walk(GPU_OVERLAY):
+        Path(directory).chmod(0o755)
+
+
+def write_the_gpu_overlay():
+    UNAME_R_OUTPUT.write_text(f"{RUNNING_KERNEL}\n")
+    for path in GPU_FILES:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(gpu_file_contents(path.name))
+        path.chmod(0o644)
+    give_every_gpu_overlay_directory_mode_0755()
+
+
+def add_the_gpu_mountpoints_to_the_root():
+    Path("/image", GPU_MODULES_MOUNTPOINT).mkdir(parents=True)
+    Path("/image", GPU_FIRMWARE_MOUNTPOINT).mkdir(parents=True)
+
+
+def remove_the_gpu_overlay():
+    if GPU_OVERLAY.is_dir() and not GPU_OVERLAY.is_symlink():
+        shutil.rmtree(GPU_OVERLAY)
+    else:
+        GPU_OVERLAY.unlink(missing_ok=True)
+
+
+def replace_the_gpu_overlay_with_a_file():
+    remove_the_gpu_overlay()
+    GPU_OVERLAY.write_bytes(b"")
+
+
+def replace_the_gpu_overlay_with_a_dangling_symlink():
+    remove_the_gpu_overlay()
+    GPU_OVERLAY.symlink_to("/nonexistent")
+
+
+def remove_the_overlay_kernel_release():
+    shutil.rmtree(GPU_OVERLAY / "modules" / RUNNING_KERNEL)
+
+
+def add_a_second_overlay_kernel_release():
+    (GPU_OVERLAY / "modules" / OTHER_KERNEL / "extra").mkdir(parents=True)
+
+
+def build_the_overlay_for_another_kernel():
+    (GPU_OVERLAY / "modules" / RUNNING_KERNEL).rename(GPU_OVERLAY / "modules" / OTHER_KERNEL)
+
+
+def remove_the_overlay_module_directory():
+    shutil.rmtree(GPU_OVERLAY_MODULES)
+
+
+def remove_the_overlay_firmware_directory():
+    shutil.rmtree(GPU_OVERLAY_FIRMWARE)
+
+
+def remove_the_root_module_mountpoint():
+    Path("/image", GPU_MODULES_MOUNTPOINT).rmdir()
+
+
+def remove_the_root_firmware_mountpoint():
+    Path("/image", GPU_FIRMWARE_MOUNTPOINT).rmdir()
+
+
+def modes_and_contents(root):
+    """Maps each path under root, root included, to its mode and, for files, its bytes."""
+    return {path.relative_to(root): (stat.S_IMODE(path.stat().st_mode), path.read_bytes() if path.is_file() else None)
+            for path in (root, *root.rglob("*"))}
 
 
 def write_the_base_image_state_list(*paths):
@@ -290,6 +401,7 @@ class BootInitrdTests(unittest.TestCase):
             shutil.rmtree(directory, ignore_errors=True)
         for device in Path("/dev").glob("vd*"):
             device.unlink()
+        remove_the_gpu_overlay()
         for record in (*SHIM_FILES, SWITCH_ROOT, SLEEP_SHIM, INIT_SLEPT, SCRATCH_KEY, "/root-hash-partition",
                        "/rtlog-digest.bin"):
             Path(record).unlink(missing_ok=True)
@@ -362,6 +474,43 @@ class BootInitrdTests(unittest.TestCase):
 
     def assert_without_fixture_bytes_in_the_message(self, holds, check):
         self.assertTrue(holds, f"rtlog-ta {check}")
+
+    def boot_a_gpu_worker(self):
+        rtmr3 = self.register(TDX_RTMR3)
+        self.attach_tdx_disks()
+        write_the_gpu_overlay()
+        add_the_gpu_mountpoints_to_the_root()
+        self.assert_booted(self.boot())
+        self.assertEqual(SYSROOT_RTLOG.read_bytes(), jcs_rtlog(ROOTFS_EVENT))
+        self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
+
+    def assert_no_gpu_overlay_names_in(self, output):
+        for name in (RUNNING_KERNEL, OTHER_KERNEL, FIRMWARE_VERSION, *(path.name for path in GPU_FILES)):
+            self.assertNotIn(name, output)
+
+    def assert_gpu_power_off(self, break_the_gpu_handoff, failed_step):
+        rtmr3 = self.register(TDX_RTMR3)
+        self.attach_tdx_disks()
+        write_the_gpu_overlay()
+        add_the_gpu_mountpoints_to_the_root()
+        break_the_gpu_handoff()
+        booted = self.boot()
+        self.assert_powered_off(booted, failed_step=failed_step, p3s_kept_out_of_output=[ROOT_P3])
+        self.assert_no_gpu_overlay_names_in(booted.stdout)
+        self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
+
+    def assert_the_root_sees_the_gpu_files(self):
+        self.assertEqual(modes_and_contents(GPU_MODULES_TARGET), {
+            Path("."): (0o755, None),
+            Path("nvidia.ko"): (0o644, gpu_file_contents("nvidia.ko")),
+            Path("nvidia-uvm.ko"): (0o644, gpu_file_contents("nvidia-uvm.ko")),
+        })
+        self.assertEqual(modes_and_contents(GPU_FIRMWARE_TARGET), {
+            Path("."): (0o755, None),
+            Path(FIRMWARE_VERSION): (0o755, None),
+            Path(FIRMWARE_VERSION, "gsp_ga10x.bin"): (0o644, gpu_file_contents("gsp_ga10x.bin")),
+            Path(FIRMWARE_VERSION, "gsp_tu10x.bin"): (0o644, gpu_file_contents("gsp_tu10x.bin")),
+        })
 
     def test_tdx_boot_journals_then_measures_the_root_disk_found_by_serial(self):
         rtmr3 = self.register(TDX_RTMR3)
@@ -673,6 +822,82 @@ class BootInitrdTests(unittest.TestCase):
         self.assert_powered_off(self.boot(), failed_step="exec switch_root", p3s_kept_out_of_output=[ROOT_P3])
         self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
 
+    def test_gpu_worker_boot_mounts_copies_of_its_gpu_files_after_the_state_overlays(self):
+        self.boot_a_gpu_worker()
+        self.assertEqual(Path("/mount-calls").read_text().splitlines(), [
+            *mounts_up_to_the_state_overlays(),
+            *gpu_mount_calls(GPU_MODULES_TARGET),
+            *gpu_mount_calls(GPU_FIRMWARE_TARGET),
+            "--move /run /sysroot/run",
+        ])
+        self.assert_the_root_sees_the_gpu_files()
+
+    def test_gpu_files_in_the_root_outlive_the_deleted_gpu_overlay(self):
+        self.boot_a_gpu_worker()
+        remove_the_gpu_overlay()
+        self.assert_the_root_sees_the_gpu_files()
+
+    def test_gpu_files_in_the_root_cannot_be_written(self):
+        self.boot_a_gpu_worker()
+        for new_file in (GPU_MODULES_TARGET / "added", GPU_FIRMWARE_TARGET / "added",
+                         GPU_FIRMWARE_TARGET / FIRMWARE_VERSION / "added"):
+            with self.subTest(create=new_file):
+                with self.assertRaises(OSError) as refused:
+                    new_file.touch()
+                self.assertEqual(refused.exception.errno, errno.EROFS)
+        for copied_file in (GPU_MODULES_TARGET / "nvidia.ko", GPU_FIRMWARE_TARGET / FIRMWARE_VERSION / "gsp_ga10x.bin"):
+            with self.subTest(overwrite=copied_file):
+                with self.assertRaises(OSError) as refused:
+                    copied_file.write_bytes(b"")
+                self.assertEqual(refused.exception.errno, errno.EROFS)
+
+    def test_gpu_file_mounts_are_read_only_nosuid_and_nodev(self):
+        self.boot_a_gpu_worker()
+        for target in (GPU_MODULES_TARGET, GPU_FIRMWARE_TARGET):
+            with self.subTest(target):
+                self.assertEqual(os.statvfs(target).f_flag & READ_ONLY_NOSUID_NODEV_FLAGS, READ_ONLY_NOSUID_NODEV_FLAGS)
+
+    def test_unusable_gpu_overlay_or_root_powers_off_before_any_gpu_mount(self):
+        cases = (  # name, change to the GPU overlay or the root, failed step
+            ("overlay is a file", replace_the_gpu_overlay_with_a_file, "the GPU overlay is not a directory"),
+            ("overlay is a dangling symlink", replace_the_gpu_overlay_with_a_dangling_symlink,
+             "the GPU overlay is not a directory"),
+            ("overlay has no kernel release", remove_the_overlay_kernel_release,
+             "the GPU overlay does not hold exactly one kernel release"),
+            ("overlay has two kernel releases", add_a_second_overlay_kernel_release,
+             "the GPU overlay does not hold exactly one kernel release"),
+            ("overlay is for another kernel", build_the_overlay_for_another_kernel,
+             "the GPU overlay is not built for the running kernel"),
+            ("overlay has no module directory", remove_the_overlay_module_directory,
+             "the GPU overlay has no module directory"),
+            ("overlay has no firmware directory", remove_the_overlay_firmware_directory,
+             "the GPU overlay has no firmware directory"),
+            ("root has no module mountpoint", remove_the_root_module_mountpoint,
+             "the root has no GPU module mountpoint"),
+            ("root has no firmware mountpoint", remove_the_root_firmware_mountpoint,
+             "the root has no GPU firmware mountpoint"),
+        )
+        for case, change_the_overlay_or_root, failed_step in cases:
+            with self.subTest(case):
+                self.reset()
+                self.assert_gpu_power_off(change_the_overlay_or_root, failed_step)
+                self.assertEqual(Path("/mount-calls").read_text().splitlines(), mounts_up_to_the_state_overlays())
+
+    def test_gpu_file_mount_or_copy_failures_power_off_before_switch_root(self):
+        cases = (  # shim made to fail, failed step
+            ("/gpu-modules-tmpfs-fails", "mount a tmpfs for the GPU modules"),
+            ("/gpu-firmware-tmpfs-fails", "mount a tmpfs for the GPU firmware"),
+            ("/gpu-modules-copy-fails", "copy the GPU modules"),
+            ("/gpu-firmware-copy-fails", "copy the GPU firmware"),
+            ("/gpu-modules-bind-fails", "bind the GPU modules read-only"),
+            ("/gpu-firmware-bind-fails", "bind the GPU firmware read-only"),
+            ("/gpu-modules-read-only-fails", "bind the GPU modules read-only"),
+            ("/gpu-firmware-read-only-fails", "bind the GPU firmware read-only"),
+        )
+        for failing_shim, failed_step in cases:
+            with self.subTest(failing_shim):
+                self.reset()
+                self.assert_gpu_power_off(Path(failing_shim).touch, failed_step)
 
 if __name__ == "__main__":
     if not Path("/confos-test-root").is_file():
