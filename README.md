@@ -326,6 +326,30 @@ UKI. `measurements.json` holds the `tdx` and `snp` members of
 `confos.boot-manifest/v1`, computed offline: TDX values from the firmware and
 boot disk, SNP launch digests of the IGVMs in ascending vCPU-count order.
 
+### `confos boot-manifest` — write the boot manifest for a boot disk's measurements
+
+```bash
+confos boot-manifest --name <boot-ta|boot-worker> --version <vX.Y.Z> \
+    --source-repo <host/owner/repo> --source-commit <commit> \
+    --kernel-version <version> [--nvidia-driver-version <version>] \
+    --measurements <measurements.json> <output.json>
+```
+
+| Arg / flag | Purpose |
+|---|---|
+| `--name <NAME>` | Boot image the measurements describe: `boot-ta` or `boot-worker`. |
+| `--version <vX.Y.Z>` | Release tag of the boot image. |
+| `--source-repo <REPO>` | Repository the boot image was built from, for example `github.com/confidential-dot-ai/confidential-os-builder`. |
+| `--source-commit <HASH>` | Full lowercase commit hash the boot image was built from. |
+| `--kernel-version <VERSION>` | Kernel version in the boot image. |
+| `--nvidia-driver-version <VERSION>` | NVIDIA driver version in the GPU overlay. Required for `boot-worker`, refused for `boot-ta`. |
+| `--measurements <PATH>` | `measurements.json` from `confos boot-measure`. |
+| `<output.json>` | New `confos.boot-manifest/v1` file. The command fails if the path exists. |
+
+The file holds the flag values and the `tdx` and `snp` members of
+`measurements.json` unchanged, as RFC 8785 canonical JSON without a trailing
+newline, so its SHA-256 is stable.
+
 ### `confos run` — boot a built VM in QEMU
 
 ```bash

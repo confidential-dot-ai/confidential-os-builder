@@ -67,7 +67,7 @@ fn tool(program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 /// Accepts one plain path component, such as a kernel or driver version.
-fn ensure_path_component(name: &str) -> Result<()> {
+pub(crate) fn ensure_path_component(name: &str) -> Result<()> {
     let plain = name
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b));

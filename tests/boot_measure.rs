@@ -299,3 +299,36 @@ fn each_input_moves_only_its_registers() {
     assert_eq!(changed_fields(&baseline, &bootloader), ["rtmr1"]);
     assert_eq!(changed_fields(&baseline, &firmware), ["mrtd"]);
 }
+
+fn boot_manifest_from(measurements: &Path, output: &Path) {
+    let repo = "github.com/confidential-dot-ai/confidential-os-builder";
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    confos()
+        .args(["boot-manifest", "--name", "boot-ta", "--version", "v0.11.0"])
+        .args(["--source-repo", repo, "--source-commit", commit])
+        .args(["--kernel-version", "6.18.2", "--measurements"])
+        .arg(measurements)
+        .arg(output)
+        .assert()
+        .success();
+}
+
+#[test]
+#[ignore = "requires systemd-repart, mkfs.vfat, mtools and ukify"]
+fn two_boot_measure_runs_give_identical_boot_manifests_of_their_measurements() {
+    let ws = Workspace(tempfile::tempdir().unwrap());
+    let disk = ws.baseline_disk();
+    let inputs = [disk.as_path(), Path::new(TDVF), Path::new(SNP_OVMF)];
+    let smp_counts = ["1", "2"];
+    let manifests = ["first-run", "second-run"].map(|run| {
+        let measurements = measured(inputs, &smp_counts, &ws.path(run));
+        let output = ws.path(&format!("{run}.json"));
+        boot_manifest_from(&ws.path(run).join("measurements.json"), &output);
+        let manifest = std::fs::read(output).unwrap();
+        let parsed: Value = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(parsed["tdx"], measurements["tdx"]);
+        assert_eq!(parsed["snp"], measurements["snp"]);
+        manifest
+    });
+    assert!(manifests[0] == manifests[1]);
+}

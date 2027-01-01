@@ -4,6 +4,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{ensure, Context, Result};
 use confos::kernel::manifest::KernelManifest;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::staged_output::{OutputPath, StagedFile};
@@ -16,7 +17,8 @@ const TOO_LONG: &str = "leaves no room for roothash=measured";
 const DEFAULT_MODULE_SIGNING_CERT: &[u8] = include_bytes!("../kernel/module-signing.crt");
 const PEM_CERTIFICATE_END: &str = "-----END CERTIFICATE-----\n";
 
-#[derive(clap::ValueEnum, Clone, Copy)]
+#[derive(clap::ValueEnum, Clone, Copy, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum Image {
     BootTa,
     BootWorker,

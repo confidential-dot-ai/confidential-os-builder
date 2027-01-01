@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::staged_output::StagedDir;
 
@@ -25,23 +25,26 @@ pub(crate) struct Args {
     output: PathBuf,
 }
 
-#[derive(Serialize)]
-struct LaunchMeasurements {
-    tdx: TdxLaunchTuple,
-    snp: SnpLaunchMeasurements,
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LaunchMeasurements {
+    pub(crate) tdx: TdxLaunchTuple,
+    pub(crate) snp: SnpLaunchMeasurements,
 }
 
 /// The boot manifest's TDX tuple; RTMR[0] depends on VM topology and is not pinned.
-#[derive(Serialize)]
-struct TdxLaunchTuple {
-    mrtd: String,
-    rtmr1: String,
-    rtmr2: String,
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TdxLaunchTuple {
+    pub(crate) mrtd: String,
+    pub(crate) rtmr1: String,
+    pub(crate) rtmr2: String,
 }
 
-#[derive(Serialize)]
-struct SnpLaunchMeasurements {
-    measurements: Vec<String>,
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SnpLaunchMeasurements {
+    pub(crate) measurements: Vec<String>,
 }
 
 pub(crate) fn run(args: &Args) -> Result<()> {
