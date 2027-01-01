@@ -1,6 +1,6 @@
 use assert_cmd::Command;
 use clap::{Args, FromArgMatches};
-use confos::RunArgs;
+use confos::{BuildArgs, RunArgs};
 use std::os::unix::fs::PermissionsExt;
 
 fn run_output(smp_counts: &[u32]) -> tempfile::TempDir {
@@ -263,6 +263,73 @@ fn test_build_rejects_skip_igvm_with_explicit_platform() {
     cmd.args(["build", "--platform", "snp", "--skip-igvm"])
         .assert()
         .failure();
+}
+
+#[test]
+fn test_build_root_disk_rejects_launch_flags() {
+    for flag in [
+        &["--platform", "snp"][..],
+        &["--skip-igvm"],
+        &["--memory", "8G"],
+        &["--smp", "4"],
+    ] {
+        let cli = [&["build", "--root-disk"][..], flag].concat();
+        let Err(error) = parse_build_args(&cli) else {
+            panic!("--root-disk accepted {flag:?}");
+        };
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert!(error.to_string().contains(flag[0]), "{error}");
+    }
+}
+
+#[test]
+fn test_build_root_disk_conflicts_with_no_env_backed_flag() {
+    let mut cmd = BuildArgs::augment_args(clap::Command::new("build"));
+    cmd.build();
+    let root_disk = cmd
+        .get_arguments()
+        .find(|a| a.get_id() == "root_disk")
+        .unwrap();
+    for arg in cmd.get_arg_conflicts_with(root_disk) {
+        assert_eq!(arg.get_env(), None, "conflicts with {}", arg.get_id());
+    }
+}
+
+#[test]
+fn test_build_root_disk_accepts_content_kernel_and_firmware_flags() {
+    let args = parse_build_args(&[
+        "build",
+        "ta",
+        "--root-disk",
+        "--cloud-init",
+        "user-data",
+        "--extra",
+        "extra",
+        "--package",
+        "curl",
+        "--script",
+        "postinst",
+        "--profile",
+        "attest",
+        "--profile-dir",
+        "ta",
+        "--sync-input",
+        "c8s-ref=abc",
+        "--kernel-config-fragment",
+        "c8s.config",
+        "--firmware",
+        "OVMF.fd",
+        "--tdx-firmware",
+        "OVMF.tdx.fd",
+    ])
+    .unwrap();
+    assert!(args.root_disk);
+}
+
+fn parse_build_args(args: &[&str]) -> Result<BuildArgs, clap::Error> {
+    let matches =
+        BuildArgs::augment_args(clap::Command::new("build")).try_get_matches_from(args)?;
+    BuildArgs::from_arg_matches(&matches)
 }
 
 #[test]

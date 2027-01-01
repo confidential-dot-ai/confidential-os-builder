@@ -1,10 +1,16 @@
 use std::path::{Path, PathBuf};
 
+mod root_disk;
+
 use crate::{
-    igvm, is_safe_name, kernel_cache, manifest, qemu, tools, BuildArgs, BuildPlatform, SyncInput,
+    igvm, is_safe_name, kernel_cache, manifest, qemu, tools, BuildArgs, BuildPlatform,
+    KernelInputs, SyncInput,
 };
 
 pub fn run(args: &BuildArgs) -> anyhow::Result<()> {
+    if args.root_disk {
+        return root_disk::build_root_disk(args);
+    }
     tracing::info!("building base image with dm-verity + UKI");
 
     // Resolve the requested platform set. --skip-igvm is the historical
@@ -78,106 +84,10 @@ pub fn run(args: &BuildArgs) -> anyhow::Result<()> {
     // Validate memory format before it reaches QEMU arg interpolation
     qemu::validate_memory(&args.memory)?;
 
-    // Validate cloud-init user-data if provided
-    if let Some(ref ci) = args.cloud_init {
-        if !ci.exists() {
-            anyhow::bail!("cloud-init user-data not found: {}", ci.display());
-        }
-    }
-
-    // Validate --extra if provided
-    if let Some(ref extra) = args.extra {
-        if !extra.exists() {
-            anyhow::bail!("--extra directory not found: {}", extra.display());
-        }
-        if !extra.is_dir() {
-            anyhow::bail!("--extra path is not a directory: {}", extra.display());
-        }
-    }
-
-    // Validate --script if provided
-    if let Some(ref script) = args.script {
-        if !script.exists() {
-            anyhow::bail!("--script file not found: {}", script.display());
-        }
-        if !script.is_file() {
-            anyhow::bail!("--script path is not a file: {}", script.display());
-        }
-    }
-
-    // Nothing above this point writes to the repo; everything below stages
-    // into shared paths. Held for the rest of the run.
-    let _build_lock = lock_checkout(Path::new(BUILD_LOCK))?;
-
-    // Never wiped at start: sync hooks stage into it during the mkosi run,
-    // and bin/confos-fetch-<NAME> stages into it before the build.
-    let mkosi_local = PathBuf::from("mkosi/base/mkosi.local");
-    let profiles_root = PathBuf::from("mkosi/base/mkosi.profiles");
-
-    // Both run unconditionally: the build that trips over a leftover is
-    // typically the one that passed neither flag.
-    sweep_stale_staged_profiles(&profiles_root)?;
-    write_sync_inputs(&mkosi_local, &args.sync_inputs)?;
-
-    let _mkosi_local_guard = RemoveDirOnDrop {
-        dir: mkosi_local.clone(),
-    };
-    let mkosi_local_extra = mkosi_local.join("mkosi.extra");
-    fs_err::create_dir_all(&mkosi_local_extra)?;
-
-    if let Some(ref extra) = args.extra {
-        copy_tree(extra, &mkosi_local_extra)?;
-    }
-
-    // Check mkosi is available up front, before any expensive work; the
-    // actual invocations resolve it again inside tools::run_mkosi.
-    tools::resolve_mkosi()?;
-
-    // Prepare output directory — check for symlinks before deletion to prevent
-    // remove_dir_all from following a symlink and deleting an unrelated directory.
-    let dir = PathBuf::from("output").join(&args.name);
-    if fs_err::exists(&dir)? {
-        let meta = fs_err::symlink_metadata(&dir)?;
-        if meta.is_symlink() {
-            anyhow::bail!(
-                "output path is a symlink (refusing to delete): {}",
-                args.name.display()
-            );
-        }
-        fs_err::remove_dir_all(&dir)?;
-    }
-    fs_err::create_dir_all(&dir)?;
-    let output = dir.canonicalize()?;
-
-    // Inject cloud-init user-data into mkosi.local/mkosi.extra seed directory (measured in verity root)
-    let seed_dir = PathBuf::from("mkosi/base/mkosi.local/mkosi.extra/var/lib/cloud/seed/nocloud");
-    if let Some(ref ci) = args.cloud_init {
-        inject_cloud_init(ci, &seed_dir)?;
-    }
-
-    // Profiles are applied by mkosi automatically via `--profile=NAME` passed
-    // through below. Static profile content (mkosi.conf + mkosi.extra/) lives
-    // in `mkosi/base/mkosi.profiles/<NAME>/`. Any host-side prep a profile
-    // needs (e.g. pulling a binary from a registry into mkosi.local/) is the
-    // operator's responsibility — see `bin/confos-fetch-<NAME>` helpers and
-    // `make build-<NAME>` targets that chain prep + build.
-    let mut profiles = args.profiles.clone();
-    let _profile_dir_guards =
-        stage_profile_dirs(&profiles_root, &args.profile_dirs, &mut profiles)?;
-    for profile in &profiles {
-        tracing::debug!("profile enabled: {profile}");
-    }
-
-    // Phase 1: ensure custom kernel artifact is current
+    let staged = stage_build(args)?;
+    let output = &staged.output;
     println!("\n=== Step 1/4: Ensuring custom kernel ===");
-    let kernel = kernel_cache::ensure_kernel(false, args.kernel_inputs.clone())?;
-    println!("custom kernel ready");
-
-    // Pre-stage the custom kernel into mkosi.extra so mkosi finds it during UKI assembly.
-    let staged_kernel_dir = PathBuf::from("mkosi/base/mkosi.local/mkosi.extra/usr/lib/modules")
-        .join(&kernel.linux_version);
-    fs_err::create_dir_all(&staged_kernel_dir)?;
-    fs_err::copy(&kernel.vmlinuz_path, staged_kernel_dir.join("vmlinuz"))?;
+    let kernel = stage_kernel(&args.kernel_inputs)?;
 
     // Step 2: Build the verity initrd via mkosi (declarative)
     println!("\n=== Step 2/4: Building verity initrd (mkosi) ===");
@@ -192,7 +102,7 @@ pub fn run(args: &BuildArgs) -> anyhow::Result<()> {
 
     // AML is built into the measured kernel. Normalize only a copy of the
     // mkosi initrd; its original may be root-owned and must remain untouched.
-    let initrd_path = prepare_initrd(&output, &mkosi_initrd)?;
+    let initrd_path = prepare_initrd(output, &mkosi_initrd)?;
     println!(
         "Initrd: {} ({})",
         initrd_path.display(),
@@ -201,42 +111,9 @@ pub fn run(args: &BuildArgs) -> anyhow::Result<()> {
 
     // Step 3: Run mkosi — builds disk with verity, UKI with root hash + our initrd + modules
     println!("\n=== Step 3/4: Building image with mkosi (verity + UKI) ===");
-    let mkosi_dir = PathBuf::from("mkosi/base");
-    if !mkosi_dir.exists() {
-        anyhow::bail!("mkosi config dir not found: {}", mkosi_dir.display());
-    }
-
-    // mkosi v27 picks its OutputDirectory by checking for `mkosi.output/`
-    // under the config dir: present → write artifacts there; absent → drop
-    // them next to `mkosi.conf`. confos's downstream code (and the `image.efi`
-    // lookup below) assumes the `mkosi.output/` layout, so create it before
-    // mkosi is invoked. Otherwise the build succeeds but the UKI / disk /
-    // roothash artifacts land at the wrong path and confos errors out with
-    // "UKI .efi not found in mkosi output."
-    fs_err::create_dir_all(mkosi_dir.join("mkosi.output"))?;
-
-    let mut mkosi_args: Vec<String> = vec![
-        "--directory".to_string(),
-        mkosi_dir.to_string_lossy().into_owned(),
-        "--force".to_string(),
-        "--initrd".to_string(),
-        initrd_path.to_string_lossy().into_owned(),
-    ];
-    for pkg in &args.package {
-        mkosi_args.push(format!("--package={pkg}"));
-    }
-    if let Some(ref script) = args.script {
-        // mkosi resolves --postinst-script relative to --directory, so anchor
-        // the user's path with canonicalize before handing it off. Enable
-        // network access so the script can fetch resources from the internet.
-        let canonical = script.canonicalize()?;
-        mkosi_args.push(format!("--postinst-script={}", canonical.display()));
-        mkosi_args.push("--with-network=yes".to_string());
-    }
-    for profile in &profiles {
-        mkosi_args.push(format!("--profile={profile}"));
-    }
-    tools::run_mkosi(&mkosi_args)?;
+    let mkosi_dir = base_config_dir()?;
+    let content = image_content_args(args, &staged.profiles)?;
+    tools::run_mkosi(&disk_image_mkosi_args(&mkosi_dir, &initrd_path, content))?;
 
     let mkosi_output = mkosi_dir.join("mkosi.output");
     // Find the split artifacts mkosi produced
@@ -531,6 +408,172 @@ pub fn run(args: &BuildArgs) -> anyhow::Result<()> {
     println!("===============================");
 
     Ok(())
+}
+
+/// The staged inputs both builds share. Dropping it unstages them.
+struct StagedBuild {
+    output: PathBuf,
+    profiles: Vec<String>,
+    _profile_dirs: Vec<RemoveDirOnDrop>,
+    _mkosi_local: RemoveDirOnDrop,
+    // INVARIANT: the last field, so the lock is released after the guards above unstage.
+    _build_lock: fs_err::File,
+}
+
+/// Validate the build inputs and stage them under the build lock.
+fn stage_build(args: &BuildArgs) -> anyhow::Result<StagedBuild> {
+    validate_image_inputs(args)?;
+    let build_lock = lock_checkout(Path::new(BUILD_LOCK))?;
+    let mkosi_local = stage_mkosi_local(args)?;
+    tools::resolve_mkosi()?;
+    let output = fresh_output_dir(Path::new("output"), &args.name)?;
+    let seed_dir = PathBuf::from("mkosi/base/mkosi.local/mkosi.extra/var/lib/cloud/seed/nocloud");
+    if let Some(ref ci) = args.cloud_init {
+        inject_cloud_init(ci, &seed_dir)?;
+    }
+    let (profiles, profile_dirs) = stage_profiles(args)?;
+    Ok(StagedBuild {
+        output,
+        profiles,
+        _profile_dirs: profile_dirs,
+        _mkosi_local: mkosi_local,
+        _build_lock: build_lock,
+    })
+}
+
+fn validate_image_inputs(args: &BuildArgs) -> anyhow::Result<()> {
+    if let Some(ref ci) = args.cloud_init {
+        if !ci.exists() {
+            anyhow::bail!("cloud-init user-data not found: {}", ci.display());
+        }
+    }
+
+    if let Some(ref extra) = args.extra {
+        if !extra.exists() {
+            anyhow::bail!("--extra directory not found: {}", extra.display());
+        }
+        if !extra.is_dir() {
+            anyhow::bail!("--extra path is not a directory: {}", extra.display());
+        }
+    }
+
+    if let Some(ref script) = args.script {
+        if !script.exists() {
+            anyhow::bail!("--script file not found: {}", script.display());
+        }
+        if !script.is_file() {
+            anyhow::bail!("--script path is not a file: {}", script.display());
+        }
+    }
+    Ok(())
+}
+
+/// Stage `--sync-input` and `--extra` under `mkosi.local/`, removed when the guard drops.
+fn stage_mkosi_local(args: &BuildArgs) -> anyhow::Result<RemoveDirOnDrop> {
+    // Keeps operator prep from bin/confos-fetch-<NAME>; the guard removes the dir after the build.
+    let mkosi_local = PathBuf::from("mkosi/base/mkosi.local");
+    write_sync_inputs(&mkosi_local, &args.sync_inputs)?;
+
+    let guard = RemoveDirOnDrop {
+        dir: mkosi_local.clone(),
+    };
+    let mkosi_local_extra = mkosi_local.join("mkosi.extra");
+    fs_err::create_dir_all(&mkosi_local_extra)?;
+
+    if let Some(ref extra) = args.extra {
+        copy_tree(extra, &mkosi_local_extra)?;
+    }
+    Ok(guard)
+}
+
+/// Recreate `root/name` empty, refusing a symlink.
+fn fresh_output_dir(root: &Path, name: &Path) -> anyhow::Result<PathBuf> {
+    let dir = root.join(name);
+    if fs_err::exists(&dir)? {
+        let meta = fs_err::symlink_metadata(&dir)?;
+        if meta.is_symlink() {
+            anyhow::bail!(
+                "output path is a symlink (refusing to delete): {}",
+                name.display()
+            );
+        }
+        fs_err::remove_dir_all(&dir)?;
+    }
+    fs_err::create_dir_all(&dir)?;
+    Ok(dir.canonicalize()?)
+}
+
+/// The enabled profiles in mkosi order, and the guards that unstage `--profile-dir` copies.
+fn stage_profiles(args: &BuildArgs) -> anyhow::Result<(Vec<String>, Vec<RemoveDirOnDrop>)> {
+    let profiles_root = Path::new("mkosi/base/mkosi.profiles");
+    sweep_stale_staged_profiles(profiles_root)?;
+    let mut profiles = args.profiles.clone();
+    let guards = stage_profile_dirs(profiles_root, &args.profile_dirs, &mut profiles)?;
+    for profile in &profiles {
+        tracing::debug!("profile enabled: {profile}");
+    }
+    Ok((profiles, guards))
+}
+
+/// Build or reuse the custom kernel and stage it into the image tree.
+fn stage_kernel(inputs: &KernelInputs) -> anyhow::Result<kernel_cache::KernelArtifact> {
+    let kernel = kernel_cache::ensure_kernel(false, inputs.clone())?;
+    println!("custom kernel ready");
+
+    let staged_kernel_dir = PathBuf::from("mkosi/base/mkosi.local/mkosi.extra/usr/lib/modules")
+        .join(&kernel.linux_version);
+    fs_err::create_dir_all(&staged_kernel_dir)?;
+    fs_err::copy(&kernel.vmlinuz_path, staged_kernel_dir.join("vmlinuz"))?;
+    Ok(kernel)
+}
+
+/// The base image's mkosi config dir, with its `mkosi.output/` created.
+fn base_config_dir() -> anyhow::Result<PathBuf> {
+    let mkosi_dir = PathBuf::from("mkosi/base");
+    if !mkosi_dir.exists() {
+        anyhow::bail!("mkosi config dir not found: {}", mkosi_dir.display());
+    }
+    // mkosi v27 writes artifacts to mkosi.output/ only if it exists.
+    fs_err::create_dir_all(mkosi_dir.join("mkosi.output"))?;
+    Ok(mkosi_dir)
+}
+
+/// The mkosi arguments that shape the image content, the same for both builds.
+fn image_content_args(args: &BuildArgs, profiles: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut content = Vec::new();
+    for pkg in &args.package {
+        content.push(format!("--package={pkg}"));
+    }
+    if let Some(ref script) = args.script {
+        // mkosi resolves --postinst-script relative to --directory.
+        let canonical = script.canonicalize()?;
+        content.push(format!("--postinst-script={}", canonical.display()));
+        content.push("--with-network=yes".to_string());
+    }
+    for profile in profiles {
+        content.push(format!("--profile={profile}"));
+    }
+    Ok(content)
+}
+
+/// mkosi arguments for the verity disk, whose UKI carries `initrd`.
+fn disk_image_mkosi_args(mkosi_dir: &Path, initrd: &Path, content: Vec<String>) -> Vec<String> {
+    let mut mkosi_args = forced_build_args(mkosi_dir);
+    mkosi_args.extend([
+        "--initrd".to_string(),
+        initrd.to_string_lossy().into_owned(),
+    ]);
+    mkosi_args.extend(content);
+    mkosi_args
+}
+
+/// mkosi arguments that rebuild the config in `mkosi_dir`, replacing its previous output.
+fn forced_build_args(mkosi_dir: &Path) -> Vec<String> {
+    vec![
+        "--directory".to_string(),
+        mkosi_dir.to_string_lossy().into_owned(),
+        "--force".to_string(),
+    ]
 }
 
 /// Return the SHA-256 recorded for `filename` in a sha256sum-compatible file.
@@ -1030,6 +1073,81 @@ mod tests {
 
     const ROOT_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const DISK_HASH: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn build_args(cli: &[&str]) -> BuildArgs {
+        use clap::{Args, FromArgMatches};
+        let matches = BuildArgs::augment_args(clap::Command::new("build"))
+            .try_get_matches_from(cli)
+            .unwrap();
+        BuildArgs::from_arg_matches(&matches).unwrap()
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    #[test]
+    fn image_content_args_pass_packages_script_and_profiles_in_order() {
+        let dir = TempDir::new().unwrap();
+        let script = dir.path().join("postinst");
+        fs_err::write(&script, "").unwrap();
+        let canonical = script.canonicalize().unwrap();
+        let script = script.to_str().unwrap();
+        let args = build_args(&["build", "--package", "a,b", "--script", script]);
+        let content = image_content_args(&args, &strings(&["attest", "ta"])).unwrap();
+        let postinst = format!("--postinst-script={}", canonical.display());
+        let expected = [
+            "--package=a",
+            "--package=b",
+            &postinst,
+            "--with-network=yes",
+            "--profile=attest",
+            "--profile=ta",
+        ];
+        assert_eq!(content, strings(&expected));
+    }
+
+    #[test]
+    fn disk_image_mkosi_args_build_the_disk_around_the_initrd() {
+        let content = strings(&["--package=a", "--profile=attest"]);
+        let args =
+            disk_image_mkosi_args(Path::new("mkosi/base"), Path::new("/o/initrd.img"), content);
+        let expected = [
+            "--directory",
+            "mkosi/base",
+            "--force",
+            "--initrd",
+            "/o/initrd.img",
+            "--package=a",
+            "--profile=attest",
+        ];
+        assert_eq!(args, strings(&expected));
+    }
+
+    #[test]
+    fn fresh_output_dir_clears_a_previous_build() {
+        let root = TempDir::new().unwrap();
+        let previous = root.path().join("ta");
+        fs_err::create_dir_all(&previous).unwrap();
+        for artifact in ["disk.raw", "uki.efi", "manifest.json"] {
+            fs_err::write(previous.join(artifact), "").unwrap();
+        }
+        let output = fresh_output_dir(root.path(), Path::new("ta")).unwrap();
+        assert_eq!(output, previous.canonicalize().unwrap());
+        assert_eq!(fs_err::read_dir(&output).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn fresh_output_dir_refuses_a_symlink() {
+        let root = TempDir::new().unwrap();
+        let target = root.path().join("elsewhere");
+        fs_err::create_dir_all(&target).unwrap();
+        fs_err::write(target.join("keep"), "").unwrap();
+        std::os::unix::fs::symlink(&target, root.path().join("ta")).unwrap();
+        let error = fresh_output_dir(root.path(), Path::new("ta")).unwrap_err();
+        assert!(error.to_string().contains("refusing to delete"));
+        assert!(target.join("keep").exists());
+    }
 
     #[test]
     fn the_image_manifest_records_the_kernel_patches() {
