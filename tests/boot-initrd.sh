@@ -1,6 +1,6 @@
 #!/bin/bash
-# Run with root on Linux. Runs the boot initrd's init in a disposable chroot with mount, dm-verity, dm-crypt, mkfs, rm,
-# cp, uname and switch_root shims.
+# Run with root on Linux. Runs the boot initrd's init in a disposable chroot with mount, umount, blkid, dm-verity,
+# dm-crypt, mkfs, rm, cp, head, uname and switch_root shims.
 set -euo pipefail
 test_script=$(realpath "${BASH_SOURCE[0]}")
 cd "$(dirname "$test_script")/.."
@@ -69,6 +69,16 @@ case "$*" in
     "-t tmpfs tmpfs /run "*)
         if [ -e /run-mount-fails ]; then exit 1; fi
         exec /usr/bin/mount "$@" ;;
+    "-t iso9660 -o ro,nodev,nosuid,noexec,norock "*" /opkeydata")
+        if [ -e /opkeydata-mount-fails ]; then exit 1; fi
+        /usr/bin/mount --bind /opkeydata-iso /opkeydata
+        exec /usr/bin/mount -o remount,bind,ro /opkeydata ;;
+    "--bind /run/confai /run/confai")
+        if [ -e /launch-files-bind-fails ]; then exit 1; fi
+        exec /usr/bin/mount "$@" ;;
+    "-o remount,bind,ro,nosuid,nodev /run/confai")
+        if [ -e /launch-files-read-only-fails ]; then exit 1; fi
+        exec /usr/bin/mount "$@" ;;
     "-t erofs -o ro /dev/mapper/root /sysroot")
         if [ -e /erofs-mount-fails ]; then exit 1; fi
         /usr/bin/mount --bind /image /sysroot
@@ -106,6 +116,22 @@ case "$*" in
     *)
         exec /usr/bin/mount "$@" ;;
 esac
+SHIM
+cat > "$fixture_root/usr/sbin/umount" <<'SHIM'
+#!/bin/bash -p
+if [ -e /opkeydata-unmount-fails ]; then exit 1; fi
+exec /usr/bin/umount "$@"
+SHIM
+cat > "$fixture_root/usr/sbin/blkid" <<'SHIM'
+#!/bin/bash -p
+[ "$*" = "--cache-file /dev/null --output device --match-token LABEL=opkeydata" ] || exit 99
+[ -e /opkeydata-disks ] || exit 2
+exec cat /opkeydata-disks
+SHIM
+cat > "$fixture_root/usr/sbin/head" <<'SHIM'
+#!/bin/bash -p
+if [ -e /launch-file-copy-fails ] && [[ "${!#}" == /opkeydata/* ]]; then exit 1; fi
+exec /usr/bin/head "$@"
 SHIM
 cat > "$fixture_root/usr/sbin/cryptsetup" <<'SHIM'
 #!/bin/bash -p
