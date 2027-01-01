@@ -98,6 +98,9 @@ cloud-init from the committed snapshot for the runner's Ubuntu release,
 which can differ from the image's release. For image-package coverage, run
 the suite in an environment matching the image's Ubuntu release and snapshot.
 
+Run the `mkosi/boot-initrd` init regressions with `sudo tests/boot-initrd.sh`;
+the case with no root disk waits 30 seconds.
+
 ## Scope
 
 Confidential OS Builder builds **confidential VM images for AMD SEV-SNP and Intel TDX** —
