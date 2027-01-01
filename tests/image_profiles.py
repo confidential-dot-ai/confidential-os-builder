@@ -282,7 +282,7 @@ printf '%s %s %s %s\\n' "$NCCL_NVLS_ENABLE" "$NCCL_CUMEM_HOST_ENABLE" "$NCCL_ENV
         self.assertIn("gpu-observability", recipes["general-purpose-gpu"]["profiles"])
 
     def test_snapshot_translation_fix_does_not_change_package_pins(self):
-        for tree in ("base", "initrd", "kernel-builder"):
+        for tree in ("base", "initrd", "boot-initrd", "kernel-builder"):
             sandbox = ROOT / "mkosi" / tree / "mkosi.sandbox/etc/apt"
             self.assertIn('Acquire::Languages "none";', (sandbox / "apt.conf.d/81-no-translations").read_text())
             self.assertIn("URIs: mirror+file:/etc/apt/mirrors/ubuntu.list", (sandbox / "sources.list.d/mkosi.sources").read_text())
@@ -292,13 +292,18 @@ printf '%s %s %s %s\\n' "$NCCL_NVLS_ENABLE" "$NCCL_CUMEM_HOST_ENABLE" "$NCCL_ENV
         action = (ROOT / ".github/actions/build-cache/action.yml").read_text()
         self.assertIn("mkosi/mkosi.pkgcache", action)
         self.assertNotIn("mkosi/base/mkosi.pkgcache", action)
-        for tree in ("base", "initrd", "kernel-builder"):
+        for tree in ("base", "initrd", "boot-initrd", "kernel-builder"):
             conf = (ROOT / "mkosi" / tree / "mkosi.conf").read_text()
             self.assertIn("PackageCacheDirectory=../mkosi.pkgcache", conf)
             self.assertIn("CacheDirectory=mkosi.cache", conf)
             self.assertIn("Incremental=false", conf)
-        for tree in ("base", "initrd"):
+        for tree in ("base", "initrd", "boot-initrd"):
             self.assertIn("OutputDirectory=mkosi.output", (ROOT / "mkosi" / tree / "mkosi.conf").read_text())
+
+    def test_boot_initrd_shares_the_initrd_sandbox_and_finalize(self):
+        boot_initrd, initrd = ROOT / "mkosi/boot-initrd", ROOT / "mkosi/initrd"
+        self.assertEqual((boot_initrd / "mkosi.sandbox").resolve(), (initrd / "mkosi.sandbox").resolve())
+        self.assertEqual((boot_initrd / "mkosi.finalize").resolve(), (initrd / "mkosi.finalize").resolve())
 
 
 class GpuModuleLatchTests(unittest.TestCase):

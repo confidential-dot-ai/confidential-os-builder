@@ -2,13 +2,15 @@
 
 `boot-manifest.schema.json` and `common.schema.json` are byte-identical copies of
 `schemas/` in github.com/confidential-dot-ai/attestation-spec at
-`1d476b6e4e7368f4cedc8a2f4cfa79b08b0fab75`. `tests/boot_measure.rs` pins their
+`3a2400c194ffdac9390f1bd4b6f34de5c3d707ee`. `tests/boot_measure.rs` pins their
 sha256 digests and checks that the `tdx` and `snp` members match what
-`confos boot-measure` writes.
+`confos boot-measure` writes. `rtlog.json` is a byte-identical copy of
+`test-vectors/rtlog.json` at the same commit, pinned by `VECTORS_SHA256` in
+`tests/boot_initrd.py`.
 
-To bump: copy both files from the new commit with
-`git show <commit>:schemas/<file>`, update the commit above and the digests in
-`pinned_schemas_are_unmodified` (`sha256sum`), then run
-`cargo test --test boot_measure`. A failure in
+To bump: copy the files from the new commit with
+`git show <commit>:<path>`, update the commit above and the digests in
+`pinned_schemas_are_unmodified` and `VECTORS_SHA256` (`sha256sum`), then run
+`cargo test --test boot_measure` and `sudo tests/boot-initrd.sh`. A failure in
 `pinned_contract_members_are_the_ones_boot_measure_writes` means the contract
 changed, and `confos boot-measure` must change with it.

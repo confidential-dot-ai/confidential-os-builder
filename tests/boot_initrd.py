@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Boot initrd regressions; run through boot-initrd.sh's disposable chroot."""
 
+import collections
 import contextlib
 import ctypes
 import errno
@@ -18,20 +19,31 @@ import unittest
 
 TDX_RTMR3 = Path("/sys/devices/virtual/misc/tdx_guest/measurements/rtmr3:sha384")
 SNP_KMR0 = Path("/sys/class/misc/sev-guest/measurements/mr0:sha384")
+REGISTER_THAT_REJECTS_WRITES = Path("/dev/full")
 INITRAMFS_RTLOG = Path("/run/confai-rtlog/rtlog.json")
 SYSROOT_RTLOG = Path("/sysroot/run/confai-rtlog/rtlog.json")
 SYSRQ = Path("/proc/sysrq-trigger")
 SWITCH_ROOT = Path("/switch-root-args")
+SLEEP_SHIM = Path("/usr/sbin/sleep")
+INIT_SLEPT = Path("/init-slept")
+VECTORS = Path("/rtlog-vectors.json")
+VECTORS_SHA256 = "3d8ba83f78bdb5acc173cdbbb1fc1de8782e327630ef914aaa0625268b29021b"
 ROOT_HASH = "9f2b" + "0" * 56 + "c104"
 OTHER_HASH = "4a10" + "0" * 56 + "88e1"
 ROOTFS_EVENT = ("rootfs", f"sha256:{ROOT_HASH}")
 LIBC = ctypes.CDLL(None, use_errno=True)
 MNT_DETACH = 2
-SHIM_FILES = ("/veritysetup-calls", "/mount-calls", "/veritysetup-fails", "/erofs-mount-fails", "/run-move-fails")
+INOTIFY_IN_OPEN = 0x20
+SHIM_FILES = ("/veritysetup-calls", "/mount-calls", "/veritysetup-fails", "/run-mount-fails", "/erofs-mount-fails",
+              "/run-move-fails")
 BOOT_TIMEOUT_SECONDS = 60
+ROOT_HASH_LEAK_PROBE_CHARS = 16
 HOSTILE_BASH_ENV = Path("/tmp/hostile-bash-env")
 HOSTILE_ENVIRONMENT = {"BASH_FUNC_dd%%": "() { echo dd replaced from the environment; }",
                        "BASH_ENV": str(HOSTILE_BASH_ENV), "SHELLOPTS": "xtrace"}
+
+RegisterOpen = collections.namedtuple("RegisterOpen", "journal chunks")
+Observation = collections.namedtuple("Observation", "returncode stdout records register_writes")
 
 
 def root_hash_partition(hex_digest):
@@ -40,6 +52,10 @@ def root_hash_partition(hex_digest):
 
 def event_digest(kind, value):
     return hashlib.sha384(f"confos-rtlog/v1\0{kind}\0{value}".encode()).digest()
+
+
+def extend(register, digest):
+    return hashlib.sha384(register + digest).digest()
 
 
 def jcs_rtlog(*events):
@@ -55,6 +71,16 @@ REJECTED_P3 = "root disk partition 3 is not 64 lowercase hex bytes and 4032 zero
 
 def read_or_none(path):
     return path.read_bytes() if path.exists() else None
+
+
+def root_hash_leak_probe(p3):
+    return p3[:ROOT_HASH_LEAK_PROBE_CHARS].decode().lower()
+
+
+def appear_at_once(path, data):
+    staged = path.with_name(f"{path.name}.staged")
+    staged.write_bytes(data)
+    staged.replace(path)
 
 
 def detach(mountpoint):
@@ -85,35 +111,96 @@ def run_init(env):
     return subprocess.CompletedProcess(init.args, init.returncode, stdout)
 
 
+def install_sleep_shim_that_marks_the_first_wait():
+    SLEEP_SHIM.write_text(f'#!/bin/bash -p\n: > {INIT_SLEPT}\nexec /usr/bin/sleep "$@"\n')
+    SLEEP_SHIM.chmod(0o755)
+
+
+def attach_once_the_init_sleeps(attach, boot_ended):
+    while not INIT_SLEPT.exists() and not boot_ended.is_set():
+        time.sleep(0.05)
+    if INIT_SLEPT.exists():
+        attach()
+
+
+def fill_pipe(fd):
+    filled = 0
+    with contextlib.suppress(BlockingIOError):
+        while True:
+            filled += os.write(fd, bytes(4096))
+    return filled
+
+
+def discard(fifo, size):
+    while size > 0:
+        size -= len(fifo.read(size))
+
+
+def read_pending(fd):
+    pending = b""
+    with contextlib.suppress(BlockingIOError):
+        while chunk := os.read(fd, 4096):
+            pending += chunk
+    return pending
+
+
+def watch_opens(path):
+    watch = LIBC.inotify_init()
+    if watch < 0 or LIBC.inotify_add_watch(watch, os.fsencode(path), INOTIFY_IN_OPEN) < 0:
+        raise OSError(ctypes.get_errno(), f"watch opens of {path}")
+    return watch
+
+
 class FakeRegister:
-    """An extend node recording the bytes of each open with the journal as it was at that open."""
+    """An extend node whose pipe starts full, so the init's write waits until the journal has been read."""
 
     def __init__(self, path):
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         os.mkfifo(path)
+        self.filler = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        self.filled = fill_pipe(self.filler)
+        self.opens = watch_opens(path)
         self.writes = []
+        self.failure = None
         self.stopping = False
         self.thread = threading.Thread(target=self.serve)
         self.thread.start()
 
     def serve(self):
-        while True:
-            # Blocks until the init opens the register, so the journal is read after that open.
-            with open(self.path, "rb", buffering=0) as fifo:
-                if self.stopping:
-                    return
-                journal = read_or_none(INITRAMFS_RTLOG)
-                chunks = list(iter(lambda: fifo.read(4096), b""))
-            self.writes.append((journal, chunks))
+        try:
+            self.record_first_open()
+        except Exception as failure:
+            self.failure = failure
+
+    def record_first_open(self):
+        os.read(self.opens, 4096)
+        journal = read_or_none(INITRAMFS_RTLOG)
+        with open(self.path, "rb", buffering=0) as fifo:
+            self.later_writes = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK)
+            os.close(self.filler)
+            os.close(self.opens)
+            opened_by_the_init = not self.stopping
+            discard(fifo, self.filled)
+            chunks = list(iter(lambda: fifo.read(4096), b""))
+        if opened_by_the_init:
+            self.writes.append(RegisterOpen(journal, chunks))
+
+    def wake_serve_if_never_opened(self):
+        os.close(os.open(self.path, os.O_WRONLY | os.O_NONBLOCK))
 
     def stop(self):
+        if self.stopping:
+            return
         self.stopping = True
-        while self.thread.is_alive():
-            # Fails with ENXIO until the server is back in its blocking open.
-            with contextlib.suppress(OSError):
-                os.close(os.open(self.path, os.O_WRONLY | os.O_NONBLOCK))
-            self.thread.join(0.1)
+        self.wake_serve_if_never_opened()
+        self.thread.join()
+        if self.failure:
+            raise self.failure
+        written_after_the_first_open = read_pending(self.later_writes)
+        os.close(self.later_writes)
+        if written_after_the_first_open:
+            raise AssertionError(f"{self.path} was written after its first open")
 
 
 class BootInitrdTests(unittest.TestCase):
@@ -132,7 +219,7 @@ class BootInitrdTests(unittest.TestCase):
             shutil.rmtree(directory, ignore_errors=True)
         for device in Path("/dev").glob("vd*"):
             device.unlink()
-        for record in (*SHIM_FILES, SWITCH_ROOT, "/root-hash-partition", "/rtlog-digest.bin"):
+        for record in (*SHIM_FILES, SWITCH_ROOT, SLEEP_SHIM, INIT_SLEPT, "/root-hash-partition", "/rtlog-digest.bin"):
             Path(record).unlink(missing_ok=True)
 
     def reset(self):
@@ -149,9 +236,12 @@ class BootInitrdTests(unittest.TestCase):
         sysfs.mkdir(parents=True)
         (sysfs / "serial").write_text(f"{serial}\n")
         if p3 is not None:
-            Path(f"/dev/{name}1").write_bytes(b"erofs")
-            Path(f"/dev/{name}2").write_bytes(b"verity")
-            Path(f"/dev/{name}3").write_bytes(p3)
+            self.add_partitions(name, p3)
+
+    def add_partitions(self, name, p3):
+        appear_at_once(Path(f"/dev/{name}1"), b"erofs")
+        appear_at_once(Path(f"/dev/{name}2"), b"verity")
+        appear_at_once(Path(f"/dev/{name}3"), p3)
 
     def boot(self, env=None):
         booted = run_init(env)
@@ -159,20 +249,47 @@ class BootInitrdTests(unittest.TestCase):
             register.stop()
         return booted
 
+    def boot_attaching_once_the_init_waits(self, attach):
+        install_sleep_shim_that_marks_the_first_wait()
+        boot_ended = threading.Event()
+        attacher = threading.Thread(target=attach_once_the_init_sleeps, args=(attach, boot_ended))
+        attacher.start()
+        try:
+            return self.boot()
+        finally:
+            boot_ended.set()
+            attacher.join()
+
     def observe(self, booted):
         records = (Path("/veritysetup-calls"), Path("/mount-calls"), INITRAMFS_RTLOG, SYSROOT_RTLOG, SWITCH_ROOT, SYSRQ)
-        return (booted.returncode, booted.stdout, [read_or_none(path) for path in records],
-                [register.writes for register in self.registers])
+        return Observation(booted.returncode, booted.stdout, [read_or_none(path) for path in records],
+                           [register.writes for register in self.registers])
+
+    def attach_disks_without_the_root_serial(self):
+        self.attach("vda", "", root_hash_partition(OTHER_HASH))
+        self.attach("vdc", "confai-scratch", root_hash_partition(OTHER_HASH))
+        self.attach("vdd", "confai-rootfs-old", root_hash_partition(OTHER_HASH))
 
     def attach_tdx_disks(self):
-        self.attach("vda", "", root_hash_partition(OTHER_HASH))
+        self.attach_disks_without_the_root_serial()
         self.attach("vdb", "confai-rootfs", ROOT_P3)
-        self.attach("vdc", "confai-scratch", root_hash_partition(OTHER_HASH))
+
+    def observe_tdx_boot_with_every_disk_present(self):
+        self.register(TDX_RTMR3)
+        self.attach_tdx_disks()
+        present = self.observe(self.boot())
+        self.assertEqual(present.returncode, 0)
+        self.assertEqual(present.register_writes, [ROOTFS_WRITES])
+        self.reset()
+        return present
 
     def assert_booted(self, booted):
         self.assertEqual(booted.returncode, 0, booted.stdout)
         self.assertEqual(SYSRQ.read_text(), "")
         self.assertEqual(SWITCH_ROOT.read_text(), "/sysroot\n/sbin/init\n")
+
+    def assert_without_fixture_bytes_in_the_message(self, holds, check):
+        self.assertTrue(holds, f"rtlog-ta {check}")
 
     def test_tdx_boot_journals_then_measures_the_root_disk_found_by_serial(self):
         rtmr3 = self.register(TDX_RTMR3)
@@ -203,6 +320,69 @@ class BootInitrdTests(unittest.TestCase):
                          f"open /dev/vda1 root /dev/vda2 {ROOT_HASH}\n")
         self.assertEqual(kmr0.writes, ROOTFS_WRITES)
 
+    def test_tdx_rtmr3_takes_precedence_over_snp_kmr0(self):
+        rtmr3 = self.register(TDX_RTMR3)
+        kmr0 = self.register(SNP_KMR0)
+        self.attach_tdx_disks()
+        self.assert_booted(self.boot())
+        self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
+        self.assertEqual(kmr0.writes, [])
+
+    def test_rootfs_event_replays_to_the_rtlog_ta_vector(self):
+        raw = VECTORS.read_bytes()
+        self.assert_without_fixture_bytes_in_the_message(hashlib.sha256(raw).hexdigest() == VECTORS_SHA256,
+                                                         "vector file digest")
+        case = next(c for c in json.loads(raw)["cases"] if c["name"] == "rtlog-ta")
+        rootfs, trust_anchor = case["input"]["rtlog"]["events"]
+        rtmr3 = self.register(TDX_RTMR3)
+        self.attach("vda", "confai-rootfs",
+                    root_hash_partition(rootfs["value"].removeprefix("sha256:")))
+        self.assert_without_fixture_bytes_in_the_message(self.boot().returncode == 0, "boot")
+        journal = json.loads(SYSROOT_RTLOG.read_bytes())
+        self.assert_without_fixture_bytes_in_the_message(journal["events"] == [rootfs], "journal")
+        rootfs_digest_from_the_init = b"".join(rtmr3.writes[0].chunks)
+        vector_trust_anchor_digest = event_digest(trust_anchor["kind"], trust_anchor["value"])
+        register = extend(extend(bytes(48), rootfs_digest_from_the_init), vector_trust_anchor_digest)
+        self.assert_without_fixture_bytes_in_the_message(register == bytes.fromhex(case["input"]["register"]),
+                                                         "replay")
+
+    def test_root_disk_that_attaches_late_boots_like_a_present_one(self):
+        present = self.observe_tdx_boot_with_every_disk_present()
+        self.register(TDX_RTMR3)
+        self.attach_disks_without_the_root_serial()
+        booted = self.boot_attaching_once_the_init_waits(lambda: self.attach("vdb", "confai-rootfs", ROOT_P3))
+        self.assertEqual(self.observe(booted), present)
+
+    def test_root_partitions_that_appear_late_boot_like_present_ones(self):
+        present = self.observe_tdx_boot_with_every_disk_present()
+        self.register(TDX_RTMR3)
+        self.attach_disks_without_the_root_serial()
+        self.attach("vdb", "confai-rootfs")
+        booted = self.boot_attaching_once_the_init_waits(lambda: self.add_partitions("vdb", ROOT_P3))
+        self.assertEqual(self.observe(booted), present)
+
+    def test_second_root_disk_during_the_partition_wait_powers_off(self):
+        rtmr3 = self.register(TDX_RTMR3)
+        self.attach("vdb", "confai-rootfs")
+
+        def attach_second_root_disk_then_partitions():
+            self.attach("vdc", "confai-rootfs", ROOT_P3)
+            self.add_partitions("vdb", ROOT_P3)
+
+        booted = self.boot_attaching_once_the_init_waits(attach_second_root_disk_then_partitions)
+        self.assert_powered_off(booted, failed_step="disks with serial confai-rootfs changed",
+                                p3s_kept_out_of_output=[ROOT_P3])
+        self.assertEqual(rtmr3.writes, [])
+        self.assert_root_disk_not_opened()
+
+    def test_root_disk_whose_partitions_never_appear_powers_off(self):
+        rtmr3 = self.register(TDX_RTMR3)
+        self.attach("vdb", "confai-rootfs")
+        self.assert_powered_off(self.boot(), failed_step="root disk partitions 1-3 did not appear",
+                                p3s_kept_out_of_output=[])
+        self.assertEqual(rtmr3.writes, [])
+        self.assert_root_disk_not_opened()
+
     def test_kernel_command_line_and_environment_do_not_change_the_boot(self):
         HOSTILE_BASH_ENV.write_text("echo BASH_ENV was sourced\n")
         self.addCleanup(HOSTILE_BASH_ENV.unlink)
@@ -218,58 +398,86 @@ class BootInitrdTests(unittest.TestCase):
             self.attach_tdx_disks()
             observed.append(self.observe(self.boot(env)))
         self.assertEqual(observed[1], observed[0])
-        self.assertEqual(observed[0][0], 0)
+        self.assertEqual(observed[0].returncode, 0)
 
-    def assert_powered_off(self, booted, register, expected_writes, partitions, failed_step):
+    def assert_powered_off(self, booted, *, failed_step, p3s_kept_out_of_output):
         self.assertEqual(booted.returncode, -signal.SIGKILL)
         self.assertEqual(booted.stdout.splitlines()[-1], f"FATAL: {failed_step}; powering off")
         self.assertEqual(SYSRQ.read_text(), "o\n")
         self.assertFalse(SWITCH_ROOT.exists())
-        self.assertEqual(register.writes if register else [], expected_writes)
-        for p3 in partitions:
-            self.assertNotIn(p3[:16].decode().lower(), booted.stdout.lower())
+        for p3 in p3s_kept_out_of_output:
+            self.assertNotIn(root_hash_leak_probe(p3), booted.stdout.lower())
 
     def assert_root_disk_not_opened(self):
         self.assertFalse(Path("/veritysetup-calls").exists())
         self.assertFalse(INITRAMFS_RTLOG.exists())
         self.assertFalse(SYSROOT_RTLOG.exists())
 
-    def test_failed_boot_steps_power_off_before_switch_root(self):
-        cases = (  # name, p3 of each disk with serial confai-rootfs, shim made to fail, register writes, failed step
-            ("no root disk", [], None, [], "no disk with serial confai-rootfs"),
-            ("two root disks", [ROOT_P3, ROOT_P3], None, [], "not exactly one disk with serial confai-rootfs"),
-            ("p3 of 4,095 bytes", [ROOT_P3[:-1]], None, [], REJECTED_P3),
-            ("p3 of 8,192 bytes", [ROOT_P3 + bytes(4096)], None, [], REJECTED_P3),
-            ("uppercase hex", [ROOT_P3.upper()], None, [], REJECTED_P3),
-            ("63 hex characters", [ROOT_HASH[1:].encode() + bytes(4033)], None, [], REJECTED_P3),
-            ("sha256: prefix", [b"sha256:" + ROOT_P3[:-7]], None, [], REJECTED_P3),
-            ("nonzero padding byte", [ROOT_P3[:-1] + b"\x01"], None, [], REJECTED_P3),
-            ("dm-verity open fails", [ROOT_P3], "/veritysetup-fails", ROOTFS_WRITES, "dm-verity open of the root disk"),
-            ("root mount fails", [ROOT_P3], "/erofs-mount-fails", ROOTFS_WRITES, "mount the verity root"),
-            ("/run move fails", [ROOT_P3], "/run-move-fails", ROOTFS_WRITES, "move /run into the root"),
+    def boot_tdx_with_root_disks(self, root_disk_p3s, failing_shim):
+        rtmr3 = self.register(TDX_RTMR3)
+        self.attach("vda", "confai-scratch", ROOT_P3)
+        for name, p3 in zip(("vdb", "vdc"), root_disk_p3s):
+            self.attach(name, "confai-rootfs", p3)
+        if failing_shim:
+            Path(failing_shim).touch()
+        return rtmr3, self.boot()
+
+    def test_failures_before_the_extend_power_off_without_opening_the_root_disk(self):
+        cases = (  # name, p3 of each disk with serial confai-rootfs, shim made to fail, failed step
+            ("no root disk", [], None, "no disk with serial confai-rootfs"),
+            ("two root disks", [ROOT_P3, ROOT_P3], None, "not exactly one disk with serial confai-rootfs"),
+            ("p3 of 4,095 bytes", [ROOT_P3[:-1]], None, REJECTED_P3),
+            ("p3 of 8,192 bytes", [ROOT_P3 + bytes(4096)], None, REJECTED_P3),
+            ("uppercase hex", [ROOT_P3.upper()], None, REJECTED_P3),
+            ("non-hex character", [b"g" + ROOT_P3[1:]], None, REJECTED_P3),
+            ("NUL in the hash", [ROOT_P3[:10] + b"\0" + ROOT_P3[11:]], None, REJECTED_P3),
+            ("63 hex characters", [ROOT_HASH[1:].encode() + bytes(4033)], None, REJECTED_P3),
+            ("sha256: prefix", [b"sha256:" + ROOT_P3[:-7]], None, REJECTED_P3),
+            ("nonzero padding byte", [ROOT_P3[:-1] + b"\x01"], None, REJECTED_P3),
+            ("/run mount fails", [ROOT_P3], "/run-mount-fails", "mount /run"),
         )
-        for case, partitions, failing_shim, writes, failed_step in cases:
+        for case, root_disk_p3s, failing_shim, failed_step in cases:
             with self.subTest(case):
                 self.reset()
-                rtmr3 = self.register(TDX_RTMR3)
-                self.attach("vda", "confai-scratch", ROOT_P3)
-                for name, p3 in zip(("vdb", "vdc"), partitions):
-                    self.attach(name, "confai-rootfs", p3)
-                if failing_shim:
-                    Path(failing_shim).touch()
-                self.assert_powered_off(self.boot(), rtmr3, writes, [ROOT_P3, *partitions], failed_step)
-                if writes == []:
-                    self.assert_root_disk_not_opened()
+                rtmr3, booted = self.boot_tdx_with_root_disks(root_disk_p3s, failing_shim)
+                self.assert_powered_off(booted, failed_step=failed_step,
+                                        p3s_kept_out_of_output=[ROOT_P3, *root_disk_p3s])
+                self.assertEqual(rtmr3.writes, [])
+                self.assert_root_disk_not_opened()
+
+    def test_failures_after_the_extend_power_off_before_switch_root(self):
+        cases = (  # name, shim made to fail, failed step
+            ("dm-verity open fails", "/veritysetup-fails", "dm-verity open of the root disk"),
+            ("root mount fails", "/erofs-mount-fails", "mount the verity root"),
+            ("/run move fails", "/run-move-fails", "move /run into the root"),
+        )
+        for case, failing_shim, failed_step in cases:
+            with self.subTest(case):
+                self.reset()
+                rtmr3, booted = self.boot_tdx_with_root_disks([ROOT_P3], failing_shim)
+                self.assert_powered_off(booted, failed_step=failed_step, p3s_kept_out_of_output=[ROOT_P3])
+                self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
 
     def test_missing_register_powers_off_before_switch_root(self):
         self.attach("vdb", "confai-rootfs", ROOT_P3)
-        self.assert_powered_off(self.boot(), None, [], [ROOT_P3], "no writable TDX RTMR[3] or SNP KMR[0]")
+        self.assert_powered_off(self.boot(), failed_step="no writable TDX RTMR[3] or SNP KMR[0]",
+                                p3s_kept_out_of_output=[ROOT_P3])
         self.assert_root_disk_not_opened()
 
     def test_register_that_cannot_be_opened_powers_off_before_switch_root(self):
         TDX_RTMR3.mkdir(parents=True)
         self.attach("vdb", "confai-rootfs", ROOT_P3)
-        self.assert_powered_off(self.boot(), None, [], [ROOT_P3], f"extend {TDX_RTMR3} with the rootfs event")
+        self.assert_powered_off(self.boot(), failed_step=f"extend {TDX_RTMR3} with the rootfs event",
+                                p3s_kept_out_of_output=[ROOT_P3])
+        self.assertFalse(Path("/veritysetup-calls").exists())
+        self.assertEqual(INITRAMFS_RTLOG.read_bytes(), jcs_rtlog(ROOTFS_EVENT))
+
+    def test_register_that_rejects_the_write_powers_off_before_switch_root(self):
+        TDX_RTMR3.parent.mkdir(parents=True)
+        TDX_RTMR3.symlink_to(REGISTER_THAT_REJECTS_WRITES)
+        self.attach("vdb", "confai-rootfs", ROOT_P3)
+        self.assert_powered_off(self.boot(), failed_step=f"extend {TDX_RTMR3} with the rootfs event",
+                                p3s_kept_out_of_output=[ROOT_P3])
         self.assertFalse(Path("/veritysetup-calls").exists())
         self.assertEqual(INITRAMFS_RTLOG.read_bytes(), jcs_rtlog(ROOTFS_EVENT))
 
@@ -279,7 +487,8 @@ class BootInitrdTests(unittest.TestCase):
         shim.write_bytes(b"\0")
         rtmr3 = self.register(TDX_RTMR3)
         self.attach("vdb", "confai-rootfs", ROOT_P3)
-        self.assert_powered_off(self.boot(), rtmr3, ROOTFS_WRITES, [ROOT_P3], "exec switch_root")
+        self.assert_powered_off(self.boot(), failed_step="exec switch_root", p3s_kept_out_of_output=[ROOT_P3])
+        self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
 
 
 if __name__ == "__main__":

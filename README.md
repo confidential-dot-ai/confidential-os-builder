@@ -99,7 +99,7 @@ which can differ from the image's release. For image-package coverage, run
 the suite in an environment matching the image's Ubuntu release and snapshot.
 
 Run the `mkosi/boot-initrd` init regressions with `sudo tests/boot-initrd.sh`;
-the case with no root disk waits 30 seconds.
+the cases with no root disk and with no root partitions each wait 30 seconds.
 
 ## Scope
 
@@ -195,11 +195,12 @@ filesystem type for repeatable builds: repart stages the root directory
 there, and its extended attributes reach the image in that filesystem's
 order.
 
-Use a separate boot image whose initrd supports this layout. Attach the disk
-read-only with virtio-blk serial `confai-rootfs`. Treat the root hash in
-partition 3 as untrusted: the host can replace all three partitions. The
-initrd must measure the hash and the verifier must compare the measured
-hash against an independently authenticated pin.
+Boot it with a `boot-ta` or `boot-worker` UKI whose base initrd is built from
+`mkosi/boot-initrd`. Attach the disk read-only with virtio-blk serial
+`confai-rootfs`. Treat the root hash in partition 3 as untrusted: the host can
+replace all three partitions. `mkosi/boot-initrd` measures the hash as the
+`rootfs` runtime-log event, and the verifier must compare the measured hash
+against an independently authenticated pin.
 
 The GPT uses 512-byte sectors:
 
@@ -223,7 +224,7 @@ confos boot-uki --image boot-worker --kernel-dir output/kernel --initrd <initrd>
 |---|---|
 | `--image <boot-ta\|boot-worker>` | Image to build, `boot-ta` by default. It sets `VARIANT_ID` in `.osrel` and the kernel check: `boot-ta` needs a kernel with modules disabled, `boot-worker` a kernel built with `--module-signing-cert`. |
 | `--kernel-dir <DIR>` | `confos kernel` output with `vmlinuz` and `manifest.json`. `vmlinuz` must match the manifest digest. For `boot-ta`, the kernel must be built without `--kernel-config-fragment`, so modules stay disabled. |
-| `--initrd <PATH>` | Prepared base initrd, copied unchanged to the start of `.initrd`. It must accept `roothash=measured`; the current `mkosi/initrd` does not. |
+| `--initrd <PATH>` | Prepared base initrd, copied unchanged to the start of `.initrd`. It must accept `roothash=measured`, which `mkosi/initrd` does not. `mkosi/boot-initrd` defines one that does; `confos` does not build it. |
 | `--stub <PATH>` | systemd-stub EFI binary. |
 | `--cmdline-file <PATH>` | One line of printable ASCII with the base kernel command line. It must not contain `roothash=`, a standalone `--` word or an unclosed quote, and with ` roothash=measured` appended it must fit in 2047 bytes. |
 | `--gpu-overlay <PATH>` | Required for `boot-worker`, refused for `boot-ta`. The `confos boot-gpu-overlay` archive, appended to `.initrd` after the base initrd; the kernel unpacks both. It is packed as given, like `--initrd`. |
