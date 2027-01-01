@@ -15,6 +15,8 @@ STATE_INDEX=0
 DEVICE_WAIT_SECONDS=30
 RTLOG_DIR=/run/confai-rtlog
 RTLOG_EVENTS=""
+WORKER_GPU_OVERLAY=/confai-gpu
+GPU_KERNEL_RELEASE=""
 
 # INVARIANT: power_off messages carry only fixed text, line numbers, register paths and event kinds.
 power_off() {
@@ -195,6 +197,61 @@ create_persistent_journal_directory() {
     mkdir -p /sysroot/var/log/journal || power_off "create /var/log/journal"
 }
 
+is_gpu_worker() {
+    [ -e "$WORKER_GPU_OVERLAY" ] || [ -L "$WORKER_GPU_OVERLAY" ]
+}
+
+read_gpu_kernel_release() {
+    local releases
+    shopt -s nullglob
+    releases=("$WORKER_GPU_OVERLAY"/modules/*)
+    shopt -u nullglob
+    [ "${#releases[@]}" -eq 1 ] || power_off "the GPU overlay does not hold exactly one kernel release"
+    GPU_KERNEL_RELEASE=${releases[0]##*/}
+    [ "$GPU_KERNEL_RELEASE" = "$(uname -r)" ] || power_off "the GPU overlay is not built for the running kernel"
+}
+
+check_gpu_overlay_directories() {
+    [ -d "$WORKER_GPU_OVERLAY/modules/$GPU_KERNEL_RELEASE/extra" ] \
+        || power_off "the GPU overlay has no module directory"
+    [ -d "$WORKER_GPU_OVERLAY/firmware/nvidia" ] || power_off "the GPU overlay has no firmware directory"
+}
+
+check_the_gpu_overlay() {
+    [ -d "$WORKER_GPU_OVERLAY" ] || power_off "the GPU overlay is not a directory"
+    read_gpu_kernel_release
+    check_gpu_overlay_directories
+}
+
+check_gpu_mountpoints_in_the_root() {
+    [ -d "/sysroot/usr/lib/modules/$GPU_KERNEL_RELEASE/extra" ] || power_off "the root has no GPU module mountpoint"
+    [ -d /sysroot/usr/lib/firmware/nvidia ] || power_off "the root has no GPU firmware mountpoint"
+}
+
+self_bind_read_only() {
+    mount --bind "$1" "$1" && mount -o remount,bind,ro,nosuid,nodev "$1"
+}
+
+# INVARIANT: the copies live in a tmpfs mounted on the target in the root, so switch_root does not delete them.
+mount_read_only_copy() {
+    local source=$1 target=$2 files=$3
+    mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs "$target" 2>/dev/null || power_off "mount a tmpfs for the $files"
+    cp -a "$source/." "$target/" 2>/dev/null || power_off "copy the $files"
+    self_bind_read_only "$target" 2>/dev/null || power_off "bind the $files read-only"
+}
+
+mount_read_only_gpu_copies() {
+    mount_read_only_copy "$WORKER_GPU_OVERLAY/modules/$GPU_KERNEL_RELEASE/extra" \
+        "/sysroot/usr/lib/modules/$GPU_KERNEL_RELEASE/extra" "GPU modules"
+    mount_read_only_copy "$WORKER_GPU_OVERLAY/firmware/nvidia" /sysroot/usr/lib/firmware/nvidia "GPU firmware"
+}
+
+hand_off_gpu_files() {
+    check_the_gpu_overlay
+    check_gpu_mountpoints_in_the_root
+    mount_read_only_gpu_copies
+}
+
 mount_run() {
     mkdir -p /run || power_off "create /run"
     mount -t tmpfs tmpfs /run -o mode=0755,size=20%,nr_inodes=800k,strictatime,nosuid,nodev \
@@ -237,5 +294,8 @@ mount_state_backing
 mount_state_overlays
 create_dbus_socket_directory
 create_persistent_journal_directory
+if is_gpu_worker; then
+    hand_off_gpu_files
+fi
 mount --move /run /sysroot/run || power_off "move /run into the root"
 exec switch_root /sysroot /sbin/init || power_off "exec switch_root"

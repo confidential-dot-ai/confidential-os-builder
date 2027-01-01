@@ -1,5 +1,6 @@
 #!/bin/bash
-# Run with root on Linux. Runs the boot initrd's init in a disposable chroot with mount, dm-verity, dm-crypt, mkfs, rm and switch_root shims.
+# Run with root on Linux. Runs the boot initrd's init in a disposable chroot with mount, dm-verity, dm-crypt, mkfs, rm,
+# cp, uname and switch_root shims.
 set -euo pipefail
 test_script=$(realpath "${BASH_SOURCE[0]}")
 cd "$(dirname "$test_script")/.."
@@ -57,6 +58,10 @@ SHIM
 cat > "$fixture_root/usr/sbin/mount" <<'SHIM'
 #!/bin/bash -p
 set -euo pipefail
+fail_printing_the_gpu_overlay_paths() {
+    find /confai-gpu >&2
+    exit 1
+}
 printf '%s\n' "$*" >> /mount-calls
 case "$*" in
     "-t proc proc /proc"|"-t sysfs sysfs /sys"|"-t devtmpfs devtmpfs /dev")
@@ -80,6 +85,24 @@ case "$*" in
     "-t overlay overlay "*)
         if [ -e /overlay-mount-fails ]; then exit 1; fi
         exec /usr/bin/mount "$@" ;;
+    "-t tmpfs -o mode=0755,nosuid,nodev tmpfs /sysroot/usr/lib/modules/"*"/extra")
+        if [ -e /gpu-modules-tmpfs-fails ]; then fail_printing_the_gpu_overlay_paths; fi
+        exec /usr/bin/mount "$@" ;;
+    "-t tmpfs -o mode=0755,nosuid,nodev tmpfs /sysroot/usr/lib/firmware/nvidia")
+        if [ -e /gpu-firmware-tmpfs-fails ]; then fail_printing_the_gpu_overlay_paths; fi
+        exec /usr/bin/mount "$@" ;;
+    "--bind /sysroot/usr/lib/modules/"*"/extra /sysroot/usr/lib/modules/"*"/extra")
+        if [ -e /gpu-modules-bind-fails ]; then fail_printing_the_gpu_overlay_paths; fi
+        exec /usr/bin/mount "$@" ;;
+    "--bind /sysroot/usr/lib/firmware/nvidia /sysroot/usr/lib/firmware/nvidia")
+        if [ -e /gpu-firmware-bind-fails ]; then fail_printing_the_gpu_overlay_paths; fi
+        exec /usr/bin/mount "$@" ;;
+    "-o remount,bind,ro,nosuid,nodev /sysroot/usr/lib/modules/"*"/extra")
+        if [ -e /gpu-modules-read-only-fails ]; then fail_printing_the_gpu_overlay_paths; fi
+        exec /usr/bin/mount "$@" ;;
+    "-o remount,bind,ro,nosuid,nodev /sysroot/usr/lib/firmware/nvidia")
+        if [ -e /gpu-firmware-read-only-fails ]; then fail_printing_the_gpu_overlay_paths; fi
+        exec /usr/bin/mount "$@" ;;
     *)
         exec /usr/bin/mount "$@" ;;
 esac
@@ -99,6 +122,25 @@ cat > "$fixture_root/usr/sbin/rm" <<'SHIM'
 #!/bin/bash -p
 if [ -e /scratch-key-removal-fails ] && [ "$*" = /scratch.key ]; then exit 1; fi
 exec /usr/bin/rm "$@"
+SHIM
+cat > "$fixture_root/usr/sbin/cp" <<'SHIM'
+#!/bin/bash -p
+fail_printing_the_gpu_overlay_paths() {
+    find /confai-gpu >&2
+    exit 1
+}
+case "$*" in
+    "-a /confai-gpu/modules/"*"/extra/. /sysroot/usr/lib/modules/"*"/extra/")
+        if [ -e /gpu-modules-copy-fails ]; then fail_printing_the_gpu_overlay_paths; fi ;;
+    "-a /confai-gpu/firmware/nvidia/. /sysroot/usr/lib/firmware/nvidia/")
+        if [ -e /gpu-firmware-copy-fails ]; then fail_printing_the_gpu_overlay_paths; fi ;;
+esac
+exec /usr/bin/cp "$@"
+SHIM
+cat > "$fixture_root/usr/sbin/uname" <<'SHIM'
+#!/bin/bash -p
+if [ "$*" = -r ]; then exec cat /uname-r-output; fi
+exec /usr/bin/uname "$@"
 SHIM
 cat > "$fixture_root/usr/sbin/switch_root" <<'SHIM'
 #!/bin/bash -p
