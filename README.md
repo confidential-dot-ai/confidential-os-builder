@@ -99,7 +99,8 @@ which can differ from the image's release. For image-package coverage, run
 the suite in an environment matching the image's Ubuntu release and snapshot.
 
 Run the `mkosi/boot-initrd` init regressions with `sudo tests/boot-initrd.sh`;
-the cases with no root disk and with no root partitions each wait 30 seconds.
+the cases with no root disk, with no root partitions and with no `opkeydata`
+disk each wait 30 seconds.
 
 ## Scope
 
@@ -201,6 +202,27 @@ Boot it with a `boot-ta` or `boot-worker` UKI whose base initrd is built from
 replace all three partitions. `mkosi/boot-initrd` measures the hash as the
 `rootfs` runtime-log event, and the verifier must compare the measured hash
 against an independently authenticated pin.
+
+Attach the launch files with Joliet names (for example `genisoimage -J`) on
+exactly one read-only ISO9660 disk labelled `opkeydata`. `mkosi/boot-initrd`
+mounts it `ro,nodev,nosuid,noexec,norock` and reads only its top level. It
+skips directories, not symlinks, whose names start with `..`, which Kubernetes
+Secret volumes add. It powers off on any other entry that is not a regular file
+named in the role's table, on two names that Joliet lookup treats as one (it
+ignores case and trailing dots), on a missing required file and on a file over
+its cap. The role is `boot-worker` if the initramfs holds the GPU overlay:
+
+| File | Role | Cap |
+|------|------|-----|
+| `trust-anchor.json` | both, required | 64 KiB |
+| `bootstrap.yaml` | both, required | 1 MiB |
+| `bootstrap.yaml.sig` | both, required | 4 KiB |
+| `etcd.yaml` | `boot-ta`, optional | 64 KiB |
+| `bootstrap-token` | `boot-worker`, optional | 16 KiB |
+
+It copies the files to `/run/confai`, `bootstrap-token` with mode 0600 and the
+others 0644, binds that directory read-only and measures the staged
+`trust-anchor.json` as the `trust-anchor` runtime-log event.
 
 The GPT uses 512-byte sectors:
 

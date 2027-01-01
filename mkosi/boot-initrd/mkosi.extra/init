@@ -17,6 +17,9 @@ RTLOG_DIR=/run/confai-rtlog
 RTLOG_EVENTS=""
 WORKER_GPU_OVERLAY=/confai-gpu
 GPU_KERNEL_RELEASE=""
+OPKEYDATA_LABEL=opkeydata
+OPKEYDATA_MOUNT=/opkeydata
+LAUNCH_FILES=/run/confai
 
 # INVARIANT: power_off messages carry only fixed text, line numbers, register paths and event kinds.
 power_off() {
@@ -252,6 +255,120 @@ hand_off_gpu_files() {
     mount_read_only_gpu_copies
 }
 
+opkeydata_disks() {
+    blkid --cache-file /dev/null --output device --match-token "LABEL=$OPKEYDATA_LABEL" || true
+}
+
+opkeydata_disk_attached() {
+    [ -n "$(opkeydata_disks)" ]
+}
+
+is_exactly_one_device() {
+    [ -n "$1" ] && [ "$(echo "$1" | wc -l)" -eq 1 ]
+}
+
+find_the_opkeydata_disk() {
+    wait_until opkeydata_disk_attached || power_off "no disk labelled $OPKEYDATA_LABEL"
+    OPKEYDATA_DISK=$(opkeydata_disks)
+    is_exactly_one_device "$OPKEYDATA_DISK" || power_off "not exactly one disk labelled $OPKEYDATA_LABEL"
+}
+
+mount_the_opkeydata_iso() {
+    mkdir -p "$OPKEYDATA_MOUNT" || power_off "create $OPKEYDATA_MOUNT"
+    mount -t iso9660 -o ro,nodev,nosuid,noexec,norock "$OPKEYDATA_DISK" "$OPKEYDATA_MOUNT" \
+        || power_off "mount the $OPKEYDATA_LABEL ISO"
+}
+
+# INVARIANT: names that the kernel's Joliet lookup treats as one name get one key.
+iso9660_name_keys() {
+    local name
+    for name in "$@"; do printf '%s\0' "$name"; done \
+        | LC_ALL=C tr 'A-Z\300-\326\330-\336' 'a-z\340-\366\370-\376' | sed -z 's/\.*$//'
+}
+
+each_name_is_listed_once() {
+    [ "$(iso9660_name_keys "$@" | LC_ALL=C sort -zu | tr -cd '\0' | wc -c)" -eq "$#" ]
+}
+
+boot_role() {
+    if is_gpu_worker; then echo worker; else echo ta; fi
+}
+
+launch_file_cap() {
+    case "$(boot_role)/$1" in
+        */trust-anchor.json) echo 65536 ;;
+        */bootstrap.yaml) echo 1048576 ;;
+        */bootstrap.yaml.sig) echo 4096 ;;
+        ta/etcd.yaml) echo 65536 ;;
+        worker/bootstrap-token) echo 16384 ;;
+        *) return 1 ;;
+    esac
+}
+
+launch_file_mode() {
+    if [ "$1" = bootstrap-token ]; then echo 0600; else echo 0644; fi
+}
+
+is_top_level_dot_dot_directory() {
+    [[ "${1##*/}" == ..* ]] && [ -d "$1" ] && [ ! -L "$1" ]
+}
+
+is_regular_file() {
+    [ -f "$1" ] && [ ! -L "$1" ]
+}
+
+copy_at_most_one_byte_over_the_cap() {
+    head -c "$(($3 + 1))" "$1" > "$2"
+}
+
+is_within_the_cap() {
+    [ "$(wc -c < "$1")" -le "$2" ]
+}
+
+# INVARIANT: a host-supplied name reaches a path under $LAUNCH_FILES only after it matched the role's table.
+stage_launch_file() {
+    local name=${1##*/} cap
+    cap=$(launch_file_cap "$name") || power_off "the $OPKEYDATA_LABEL ISO holds a name the role does not accept"
+    is_regular_file "$1" || power_off "a launch file is not a regular file"
+    copy_at_most_one_byte_over_the_cap "$1" "$LAUNCH_FILES/$name" "$cap" || power_off "copy a launch file"
+    chmod "$(launch_file_mode "$name")" "$LAUNCH_FILES/$name" || power_off "set the mode of a launch file"
+    is_within_the_cap "$LAUNCH_FILES/$name" "$cap" || power_off "a launch file is over its size cap"
+}
+
+stage_launch_files_from_the_iso() {
+    local entries_with_dot_names entry
+    mkdir -m 0755 "$LAUNCH_FILES" || power_off "create $LAUNCH_FILES"
+    shopt -s dotglob nullglob
+    entries_with_dot_names=("$OPKEYDATA_MOUNT"/*)
+    shopt -u dotglob nullglob
+    each_name_is_listed_once "${entries_with_dot_names[@]##*/}" \
+        || power_off "a name on the $OPKEYDATA_LABEL ISO is listed twice"
+    for entry in "${entries_with_dot_names[@]}"; do
+        if is_top_level_dot_dot_directory "$entry"; then continue; fi
+        stage_launch_file "$entry"
+    done
+}
+
+check_required_launch_files() {
+    [ -e "$LAUNCH_FILES/trust-anchor.json" ] || power_off "no trust-anchor.json on the $OPKEYDATA_LABEL ISO"
+    [ -e "$LAUNCH_FILES/bootstrap.yaml" ] || power_off "no bootstrap.yaml on the $OPKEYDATA_LABEL ISO"
+    [ -e "$LAUNCH_FILES/bootstrap.yaml.sig" ] || power_off "no bootstrap.yaml.sig on the $OPKEYDATA_LABEL ISO"
+}
+
+stage_launch_files() {
+    find_the_opkeydata_disk
+    mount_the_opkeydata_iso
+    stage_launch_files_from_the_iso
+    check_required_launch_files
+    self_bind_read_only "$LAUNCH_FILES" || power_off "bind the launch files read-only"
+    umount "$OPKEYDATA_MOUNT" || power_off "unmount the $OPKEYDATA_LABEL ISO"
+}
+
+# INVARIANT: the trust-anchor event hashes the staged read-only bytes the root reads.
+staged_trust_anchor_sha256() {
+    sha256sum < "$LAUNCH_FILES/trust-anchor.json" | cut -d' ' -f1
+}
+
 mount_run() {
     mkdir -p /run || power_off "create /run"
     mount -t tmpfs tmpfs /run -o mode=0755,size=20%,nr_inodes=800k,strictatime,nosuid,nodev \
@@ -289,6 +406,8 @@ find_root_disk
 read_root_hash
 mount_run
 record_event rootfs "$ROOT_HASH"
+stage_launch_files
+record_event trust-anchor "$(staged_trust_anchor_sha256)"
 mount_verity_root
 mount_state_backing
 mount_state_overlays

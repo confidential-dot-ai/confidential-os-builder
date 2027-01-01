@@ -5,13 +5,16 @@ import collections
 import contextlib
 import ctypes
 import errno
+import functools
 import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import threading
 import time
@@ -34,13 +37,17 @@ ROOTFS_EVENT = ("rootfs", f"sha256:{ROOT_HASH}")
 LIBC = ctypes.CDLL(None, use_errno=True)
 MNT_DETACH = 2
 INOTIFY_IN_OPEN = 0x20
+INOTIFY_IN_CLOSE_WRITE = 0x08
+INOTIFY_EVENT = struct.Struct("iIII")
 SHIM_FILES = ("/veritysetup-calls", "/mount-calls", "/veritysetup-fails", "/run-mount-fails", "/erofs-mount-fails",
               "/run-move-fails", "/scratch-calls", "/scratch-key-size-and-sha256", "/cryptsetup-fails", "/mkfs-fails",
               "/state-mount-fails", "/scratch-key-removal-fails", "/overlay-mount-fails",
               "/vdb-serial-after-veritysetup", "/uname-r-output", "/gpu-modules-tmpfs-fails",
               "/gpu-firmware-tmpfs-fails", "/gpu-modules-copy-fails", "/gpu-firmware-copy-fails",
               "/gpu-modules-bind-fails", "/gpu-firmware-bind-fails", "/gpu-modules-read-only-fails",
-              "/gpu-firmware-read-only-fails")
+              "/gpu-firmware-read-only-fails", "/opkeydata-disks", "/opkeydata-mount-fails",
+              "/launch-file-copy-fails", "/launch-files-bind-fails", "/launch-files-read-only-fails",
+              "/opkeydata-unmount-fails")
 BOOT_TIMEOUT_SECONDS = 60
 ROOT_HASH_LEAK_PROBE_CHARS = 16
 HOSTILE_BASH_ENV = Path("/tmp/hostile-bash-env")
@@ -70,6 +77,37 @@ def jcs_rtlog(*events):
 
 
 ROOTFS_WRITES = [(jcs_rtlog(ROOTFS_EVENT), [event_digest(*ROOTFS_EVENT)])]
+OPKEYDATA_DISKS = Path("/opkeydata-disks")
+OPKEYDATA_DISK = "/dev/sr0"
+OPKEYDATA_ISO = Path("/opkeydata-iso")
+OPKEYDATA_MOUNT = Path("/opkeydata")
+INITRAMFS_LAUNCH_FILES = Path("/run/confai")
+SYSROOT_LAUNCH_FILES = Path("/sysroot/run/confai")
+REQUIRED_LAUNCH_FILES = {
+    "trust-anchor.json": b'{"trust anchor":"test"}\n',
+    "bootstrap.yaml": b"bootstrap: test\n",
+    "bootstrap.yaml.sig": b"test signature\n",
+}
+LAUNCH_FILE_CAPS = {"trust-anchor.json": 65536, "bootstrap.yaml": 1048576, "bootstrap.yaml.sig": 4096,
+                    "etcd.yaml": 65536, "bootstrap-token": 16384}
+OPTIONAL_LAUNCH_FILE = {"TA": "etcd.yaml", "worker": "bootstrap-token"}
+SECRET_VOLUME_DIRECTORIES = ("..data", "..2027_01_01_00_00_00.000000000")
+HOST_SUPPLIED_NAMES = ("unlisted-name", "Trust-Anchor.json", ".hidden-name", "unlisted-directory", ".hidden-directory",
+                       "..Data", *SECRET_VOLUME_DIRECTORIES)
+LAUNCH_FILE_MOUNTS = [
+    f"-t iso9660 -o ro,nodev,nosuid,noexec,norock {OPKEYDATA_DISK} /opkeydata",
+    "--bind /run/confai /run/confai",
+    "-o remount,bind,ro,nosuid,nodev /run/confai",
+]
+
+
+def trust_anchor_event(data):
+    return "trust-anchor", f"sha256:{hashlib.sha256(data).hexdigest()}"
+
+
+TRUST_ANCHOR_EVENT = trust_anchor_event(REQUIRED_LAUNCH_FILES["trust-anchor.json"])
+BOOT_EVENTS = (ROOTFS_EVENT, TRUST_ANCHOR_EVENT)
+BOOT_WRITES = [*ROOTFS_WRITES, (jcs_rtlog(*BOOT_EVENTS), [event_digest(*TRUST_ANCHOR_EVENT)])]
 ROOT_P3 = root_hash_partition(ROOT_HASH)
 REJECTED_P3 = "root disk partition 3 is not 64 lowercase hex bytes and 4032 zeros"
 STATE_LISTS = Path("/image/usr/lib/confai/state.d")
@@ -85,6 +123,7 @@ MOUNTS_UP_TO_THE_VERITY_ROOT = [
     "-t sysfs sysfs /sys",
     "-t devtmpfs devtmpfs /dev",
     "-t tmpfs tmpfs /run -o mode=0755,size=20%,nr_inodes=800k,strictatime,nosuid,nodev",
+    *LAUNCH_FILE_MOUNTS,
     "-t erofs -o ro /dev/mapper/root /sysroot",
 ]
 UNAME_R_OUTPUT = Path("/uname-r-output")
@@ -221,6 +260,83 @@ def write_the_base_image_state_list(*paths):
         Path("/image", path).mkdir(parents=True)
 
 
+def write_a_launch_file(name, data):
+    (OPKEYDATA_ISO / name).write_bytes(data)
+
+
+def adding_a_file_named(name):
+    return functools.partial(write_a_launch_file, name, b"not a launch file\n")
+
+
+def attach_the_opkeydata_disk():
+    OPKEYDATA_DISKS.write_text(f"{OPKEYDATA_DISK}\n")
+
+
+def write_the_opkeydata_iso(files):
+    OPKEYDATA_ISO.mkdir()
+    for name, data in files.items():
+        write_a_launch_file(name, data)
+    attach_the_opkeydata_disk()
+
+
+def add_the_secret_volume_directories():
+    for directory in SECRET_VOLUME_DIRECTORIES:
+        (OPKEYDATA_ISO / directory / "nested").mkdir(parents=True)
+        (OPKEYDATA_ISO / directory / "unlisted-name").write_bytes(b"not a launch file\n")
+        (OPKEYDATA_ISO / directory / "trust-anchor.json").write_bytes(b"not the top-level trust anchor\n")
+
+
+def staged(files):
+    """The modes_and_contents of /run/confai holding exactly these launch files; only the bootstrap token is 0600."""
+    return {Path("."): (0o755, None),
+            **{Path(name): (0o600 if name == "bootstrap-token" else 0o644, data) for name, data in files.items()}}
+
+
+def become_a_gpu_worker():
+    write_the_gpu_overlay()
+    add_the_gpu_mountpoints_to_the_root()
+
+
+ROLES = {"TA": remove_the_gpu_overlay, "worker": become_a_gpu_worker}
+
+
+def add_an_etcd_yaml_to_a_worker():
+    become_a_gpu_worker()
+    write_a_launch_file("etcd.yaml", b"etcd: test\n")
+
+
+def add_a_dot_dot_symlink_to_a_directory():
+    (OPKEYDATA_ISO / "..2027_01_01_00_00_00.000000000").mkdir()
+    (OPKEYDATA_ISO / "..data").symlink_to("..2027_01_01_00_00_00.000000000")
+
+
+def adding_a_file_beside_a_directory(file_name, directory_name):
+    def add():
+        write_a_launch_file(file_name, b"not a directory\n")
+        (OPKEYDATA_ISO / directory_name).mkdir()
+    return add
+
+
+def replace_the_trust_anchor_with_a_symlink():
+    (OPKEYDATA_ISO / "..data").mkdir()
+    (OPKEYDATA_ISO / "trust-anchor.json").rename(OPKEYDATA_ISO / "..data" / "trust-anchor.json")
+    (OPKEYDATA_ISO / "trust-anchor.json").symlink_to("..data/trust-anchor.json")
+
+
+def nest_a_secret_volume_directory_in_an_unlisted_directory():
+    (OPKEYDATA_ISO / "unlisted-directory" / "..data").mkdir(parents=True)
+
+
+def replace_the_trust_anchor_with_a_directory():
+    (OPKEYDATA_ISO / "trust-anchor.json").unlink()
+    (OPKEYDATA_ISO / "trust-anchor.json").mkdir()
+
+
+def replace_the_trust_anchor_with_a_fifo():
+    (OPKEYDATA_ISO / "trust-anchor.json").unlink()
+    os.mkfifo(OPKEYDATA_ISO / "trust-anchor.json")
+
+
 def files_outside_the_host_usr():
     for directory, subdirectories, files in os.walk("/"):
         if directory == "/":
@@ -311,76 +427,102 @@ def fill_pipe(fd):
     return filled
 
 
-def discard(fifo, size):
+def discard(fd, size):
     while size > 0:
-        size -= len(fifo.read(size))
+        size -= len(os.read(fd, size))
 
 
-def read_pending(fd):
-    pending = b""
+def read_chunks(fd):
+    chunks = []
     with contextlib.suppress(BlockingIOError):
         while chunk := os.read(fd, 4096):
-            pending += chunk
-    return pending
+            chunks.append(chunk)
+    return chunks
 
 
-def watch_opens(path):
+def watch_opens_and_closes(path):
     watch = LIBC.inotify_init()
-    if watch < 0 or LIBC.inotify_add_watch(watch, os.fsencode(path), INOTIFY_IN_OPEN) < 0:
-        raise OSError(ctypes.get_errno(), f"watch opens of {path}")
+    if watch < 0 or LIBC.inotify_add_watch(watch, os.fsencode(path), INOTIFY_IN_OPEN | INOTIFY_IN_CLOSE_WRITE) < 0:
+        raise OSError(ctypes.get_errno(), f"watch opens and closes of {path}")
     return watch
 
 
+def expect_event(watch, mask):
+    _watch, event_mask, _cookie, name_length = INOTIFY_EVENT.unpack(os.read(watch, INOTIFY_EVENT.size))
+    if (event_mask, name_length) != (mask, 0):
+        raise AssertionError(f"inotify event {event_mask:#x} instead of {mask:#x}")
+
+
+class FullFifo:
+    """A FIFO whose pipe is full, so a write to it waits until release_the_writer drains the pipe."""
+
+    def __init__(self, path):
+        os.mkfifo(path)
+        self.pipe = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        self.full_size = fill_pipe(self.pipe)
+        self.events = watch_opens_and_closes(path)
+
+    def release_the_writer(self):
+        discard(self.pipe, self.full_size)
+        expect_event(self.events, INOTIFY_IN_CLOSE_WRITE)
+        return read_chunks(self.pipe)
+
+    def close(self):
+        os.close(self.pipe)
+        os.close(self.events)
+
+
 class FakeRegister:
-    """An extend node whose pipe starts full, so the init's write waits until the journal has been read."""
+    """An extend node that swaps in a fresh FullFifo at each open, so every write waits until the journal is read."""
 
     def __init__(self, path):
         self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        os.mkfifo(path)
-        self.filler = os.open(path, os.O_RDWR | os.O_NONBLOCK)
-        self.filled = fill_pipe(self.filler)
-        self.opens = watch_opens(path)
+        self.fifo = self.put_a_full_fifo_in_place()
+        self.stop_reading, self.stop_writing = os.pipe()
         self.writes = []
         self.failure = None
         self.stopping = False
         self.thread = threading.Thread(target=self.serve)
         self.thread.start()
 
+    def put_a_full_fifo_in_place(self):
+        staged = self.path.with_name(f"{self.path.name}.staged")
+        fifo = FullFifo(staged)
+        staged.replace(self.path)
+        return fifo
+
     def serve(self):
         try:
-            self.record_first_open()
+            while self.opened_before_the_stop():
+                self.record_the_open()
         except Exception as failure:
             self.failure = failure
 
-    def record_first_open(self):
-        os.read(self.opens, 4096)
-        journal = read_or_none(INITRAMFS_RTLOG)
-        with open(self.path, "rb", buffering=0) as fifo:
-            self.later_writes = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK)
-            os.close(self.filler)
-            os.close(self.opens)
-            opened_by_the_init = not self.stopping
-            discard(fifo, self.filled)
-            chunks = list(iter(lambda: fifo.read(4096), b""))
-        if opened_by_the_init:
-            self.writes.append(RegisterOpen(journal, chunks))
+    def opened_before_the_stop(self):
+        readable, _, _ = select.select([self.fifo.events, self.stop_reading], [], [])
+        if self.fifo.events not in readable:
+            return False
+        expect_event(self.fifo.events, INOTIFY_IN_OPEN)
+        return True
 
-    def wake_serve_if_never_opened(self):
-        os.close(os.open(self.path, os.O_WRONLY | os.O_NONBLOCK))
+    def record_the_open(self):
+        journal = read_or_none(INITRAMFS_RTLOG)
+        opened, self.fifo = self.fifo, self.put_a_full_fifo_in_place()
+        self.writes.append(RegisterOpen(journal, opened.release_the_writer()))
+        opened.close()
 
     def stop(self):
         if self.stopping:
             return
         self.stopping = True
-        self.wake_serve_if_never_opened()
+        os.write(self.stop_writing, b"\0")
         self.thread.join()
+        self.fifo.close()
+        os.close(self.stop_reading)
+        os.close(self.stop_writing)
         if self.failure:
             raise self.failure
-        written_after_the_first_open = read_pending(self.later_writes)
-        os.close(self.later_writes)
-        if written_after_the_first_open:
-            raise AssertionError(f"{self.path} was written after its first open")
 
 
 class BootInitrdTests(unittest.TestCase):
@@ -389,6 +531,7 @@ class BootInitrdTests(unittest.TestCase):
         SYSRQ.write_text("")
         Path("/image/run").mkdir(parents=True, exist_ok=True)
         write_the_base_image_state_list(*BASE_IMAGE_STATE_PATHS)
+        write_the_opkeydata_iso(REQUIRED_LAUNCH_FILES)
         self.registers = []
 
     def tearDown(self):
@@ -397,7 +540,8 @@ class BootInitrdTests(unittest.TestCase):
         detach("/sysroot")
         detach("/run")
         detach("/state")
-        for directory in ("/sysroot", "/run", "/state", "/image", "/sys"):
+        detach(str(OPKEYDATA_MOUNT))
+        for directory in ("/sysroot", "/run", "/state", "/image", "/sys", OPKEYDATA_MOUNT, OPKEYDATA_ISO):
             shutil.rmtree(directory, ignore_errors=True)
         for device in Path("/dev").glob("vd*"):
             device.unlink()
@@ -463,7 +607,7 @@ class BootInitrdTests(unittest.TestCase):
         self.attach_tdx_disks()
         present = self.observe(self.boot())
         self.assertEqual(present.returncode, 0)
-        self.assertEqual(present.register_writes, [ROOTFS_WRITES])
+        self.assertEqual(present.register_writes, [BOOT_WRITES])
         self.reset()
         return present
 
@@ -481,8 +625,8 @@ class BootInitrdTests(unittest.TestCase):
         write_the_gpu_overlay()
         add_the_gpu_mountpoints_to_the_root()
         self.assert_booted(self.boot())
-        self.assertEqual(SYSROOT_RTLOG.read_bytes(), jcs_rtlog(ROOTFS_EVENT))
-        self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
+        self.assertEqual(SYSROOT_RTLOG.read_bytes(), jcs_rtlog(*BOOT_EVENTS))
+        self.assertEqual(rtmr3.writes, BOOT_WRITES)
 
     def assert_no_gpu_overlay_names_in(self, output):
         for name in (RUNNING_KERNEL, OTHER_KERNEL, FIRMWARE_VERSION, *(path.name for path in GPU_FILES)):
@@ -497,7 +641,7 @@ class BootInitrdTests(unittest.TestCase):
         booted = self.boot()
         self.assert_powered_off(booted, failed_step=failed_step, p3s_kept_out_of_output=[ROOT_P3])
         self.assert_no_gpu_overlay_names_in(booted.stdout)
-        self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
+        self.assertEqual(rtmr3.writes, BOOT_WRITES)
 
     def assert_the_root_sees_the_gpu_files(self):
         self.assertEqual(modes_and_contents(GPU_MODULES_TARGET), {
@@ -524,11 +668,11 @@ class BootInitrdTests(unittest.TestCase):
             *overlay_mount_calls(*BASE_IMAGE_STATE_PATHS),
             "--move /run /sysroot/run",
         ])
-        self.assertEqual(SYSROOT_RTLOG.read_bytes(), jcs_rtlog(ROOTFS_EVENT))
+        self.assertEqual(SYSROOT_RTLOG.read_bytes(), jcs_rtlog(*BOOT_EVENTS))
         self.assertEqual(stat.S_IMODE(SYSROOT_RTLOG.stat().st_mode), 0o644)
         self.assertEqual(stat.S_IMODE(SYSROOT_RTLOG.parent.stat().st_mode), 0o755)
         self.assertFalse(INITRAMFS_RTLOG.exists())
-        self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
+        self.assertEqual(rtmr3.writes, BOOT_WRITES)
 
     def test_snp_boot_extends_kmr0_with_the_root_disk_on_vda(self):
         kmr0 = self.register(SNP_KMR0)
@@ -537,14 +681,14 @@ class BootInitrdTests(unittest.TestCase):
         self.assert_booted(self.boot())
         self.assertEqual(Path("/veritysetup-calls").read_text(),
                          f"open /dev/vda1 root /dev/vda2 {ROOT_HASH}\n")
-        self.assertEqual(kmr0.writes, ROOTFS_WRITES)
+        self.assertEqual(kmr0.writes, BOOT_WRITES)
 
     def test_tdx_rtmr3_takes_precedence_over_snp_kmr0(self):
         rtmr3 = self.register(TDX_RTMR3)
         kmr0 = self.register(SNP_KMR0)
         self.attach_tdx_disks()
         self.assert_booted(self.boot())
-        self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
+        self.assertEqual(rtmr3.writes, BOOT_WRITES)
         self.assertEqual(kmr0.writes, [])
 
     def test_rootfs_event_replays_to_the_rtlog_ta_vector(self):
@@ -558,7 +702,9 @@ class BootInitrdTests(unittest.TestCase):
                     root_hash_partition(rootfs["value"].removeprefix("sha256:")))
         self.assert_without_fixture_bytes_in_the_message(self.boot().returncode == 0, "boot")
         journal = json.loads(SYSROOT_RTLOG.read_bytes())
-        self.assert_without_fixture_bytes_in_the_message(journal["events"] == [rootfs], "journal")
+        fixture_trust_anchor = {"kind": TRUST_ANCHOR_EVENT[0], "value": TRUST_ANCHOR_EVENT[1]}
+        self.assert_without_fixture_bytes_in_the_message(journal["events"] == [rootfs, fixture_trust_anchor],
+                                                         "journal")
         rootfs_digest_from_the_init = b"".join(rtmr3.writes[0].chunks)
         vector_trust_anchor_digest = event_digest(trust_anchor["kind"], trust_anchor["value"])
         register = extend(extend(bytes(48), rootfs_digest_from_the_init), vector_trust_anchor_digest)
@@ -603,14 +749,14 @@ class BootInitrdTests(unittest.TestCase):
         self.assert_powered_off(self.boot(), failed_step="the root disk has serial confai-scratch",
                                 p3s_kept_out_of_output=[ROOT_P3])
         self.assertFalse(SCRATCH_CALLS.exists())
-        self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
+        self.assertEqual(rtmr3.writes, BOOT_WRITES)
 
     def test_state_tmpfs_that_cannot_be_mounted_powers_off_before_switch_root(self):
         rtmr3 = self.register(TDX_RTMR3)
         self.attach("vdb", "confai-rootfs", ROOT_P3)
         Path("/state-mount-fails").touch()
         self.assert_powered_off(self.boot(), failed_step="mount a tmpfs at /state", p3s_kept_out_of_output=[ROOT_P3])
-        self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
+        self.assertEqual(rtmr3.writes, BOOT_WRITES)
 
     def test_each_boot_opens_the_scratch_disk_with_a_fresh_64_byte_key_and_leaves_no_copy(self):
         keys_seen = []
@@ -671,7 +817,7 @@ class BootInitrdTests(unittest.TestCase):
                 self.assert_powered_off(booted, failed_step=failed_step, p3s_kept_out_of_output=[ROOT_P3])
                 for listed in ("opt/missing", "etc/hostname", "50-profile.conf"):
                     self.assertNotIn(listed, booted.stdout)
-                self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
+                self.assertEqual(rtmr3.writes, BOOT_WRITES)
 
     def test_root_disk_that_attaches_late_boots_like_a_present_one(self):
         present = self.observe_tdx_boot_with_every_disk_present()
@@ -788,7 +934,7 @@ class BootInitrdTests(unittest.TestCase):
                 self.reset()
                 rtmr3, booted = self.boot_tdx_with_root_disks([ROOT_P3], failing_shim)
                 self.assert_powered_off(booted, failed_step=failed_step, p3s_kept_out_of_output=[ROOT_P3])
-                self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
+                self.assertEqual(rtmr3.writes, BOOT_WRITES)
 
     def test_missing_register_powers_off_before_switch_root(self):
         self.attach("vdb", "confai-rootfs", ROOT_P3)
@@ -820,7 +966,7 @@ class BootInitrdTests(unittest.TestCase):
         rtmr3 = self.register(TDX_RTMR3)
         self.attach("vdb", "confai-rootfs", ROOT_P3)
         self.assert_powered_off(self.boot(), failed_step="exec switch_root", p3s_kept_out_of_output=[ROOT_P3])
-        self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
+        self.assertEqual(rtmr3.writes, BOOT_WRITES)
 
     def test_gpu_worker_boot_mounts_copies_of_its_gpu_files_after_the_state_overlays(self):
         self.boot_a_gpu_worker()
@@ -898,6 +1044,138 @@ class BootInitrdTests(unittest.TestCase):
             with self.subTest(failing_shim):
                 self.reset()
                 self.assert_gpu_power_off(Path(failing_shim).touch, failed_step)
+
+    def boot_tdx(self):
+        rtmr3 = self.register(TDX_RTMR3)
+        self.attach_tdx_disks()
+        self.assert_booted(self.boot())
+        return rtmr3
+
+    def assert_the_root_sees_the_launch_files(self, files):
+        self.assertEqual(modes_and_contents(SYSROOT_LAUNCH_FILES), staged(files))
+        for path in (SYSROOT_LAUNCH_FILES, *SYSROOT_LAUNCH_FILES.iterdir()):
+            self.assertEqual((path.stat().st_uid, path.stat().st_gid), (0, 0))
+
+    def assert_power_off_before_the_trust_anchor_event(self, break_the_launch_files, failed_step):
+        rtmr3 = self.register(TDX_RTMR3)
+        self.attach_tdx_disks()
+        break_the_launch_files()
+        booted = self.boot()
+        self.assert_powered_off(booted, failed_step=failed_step, p3s_kept_out_of_output=[ROOT_P3])
+        for name in HOST_SUPPLIED_NAMES:
+            self.assertNotIn(name, booted.stdout)
+        self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
+        self.assertFalse(Path("/veritysetup-calls").exists())
+
+    def test_ta_boot_skips_secret_volume_directories_and_measures_the_staged_trust_anchor(self):
+        add_the_secret_volume_directories()
+        rtmr3 = self.boot_tdx()
+        self.assert_the_root_sees_the_launch_files(REQUIRED_LAUNCH_FILES)
+        self.assertEqual(SYSROOT_RTLOG.read_bytes(), jcs_rtlog(*BOOT_EVENTS))
+        self.assertEqual(rtmr3.writes, BOOT_WRITES)
+        self.assertEqual(list(OPKEYDATA_MOUNT.iterdir()), [])
+
+    def test_launch_files_in_the_root_cannot_be_written(self):
+        self.boot_tdx()
+        self.assertEqual(os.statvfs(SYSROOT_LAUNCH_FILES).f_flag & READ_ONLY_NOSUID_NODEV_FLAGS,
+                         READ_ONLY_NOSUID_NODEV_FLAGS)
+        with self.assertRaises(OSError) as refused:
+            (SYSROOT_LAUNCH_FILES / "added").touch()
+        self.assertEqual(refused.exception.errno, errno.EROFS)
+        with self.assertRaises(OSError) as refused:
+            (SYSROOT_LAUNCH_FILES / "trust-anchor.json").write_bytes(b"")
+        self.assertEqual(refused.exception.errno, errno.EROFS)
+
+    def test_opkeydata_disk_that_attaches_late_boots_like_a_present_one(self):
+        present = self.observe_tdx_boot_with_every_disk_present()
+        self.register(TDX_RTMR3)
+        self.attach_tdx_disks()
+        OPKEYDATA_DISKS.unlink()
+        booted = self.boot_attaching_once_the_init_waits(attach_the_opkeydata_disk)
+        self.assertEqual(self.observe(booted), present)
+
+    def test_each_role_stages_its_optional_launch_file(self):
+        for role, become_the_role in ROLES.items():
+            name, data = OPTIONAL_LAUNCH_FILE[role], f"{OPTIONAL_LAUNCH_FILE[role]} for the test\n".encode()
+            with self.subTest(role):
+                self.reset()
+                become_the_role()
+                write_a_launch_file(name, data)
+                self.boot_tdx()
+                self.assert_the_root_sees_the_launch_files({**REQUIRED_LAUNCH_FILES, name: data})
+
+    def test_missing_required_launch_file_powers_off_before_the_trust_anchor_event(self):
+        for role, become_the_role in ROLES.items():
+            for name in REQUIRED_LAUNCH_FILES:
+                with self.subTest(role, name=name):
+                    self.reset()
+                    become_the_role()
+                    self.assert_power_off_before_the_trust_anchor_event((OPKEYDATA_ISO / name).unlink,
+                                                                        f"no {name} on the opkeydata ISO")
+
+    def test_each_launch_file_at_its_cap_boots_and_over_it_powers_off_before_the_trust_anchor_event(self):
+        for role, become_the_role in ROLES.items():
+            for name in (*REQUIRED_LAUNCH_FILES, OPTIONAL_LAUNCH_FILE[role]):
+                for size, boot_and_check in (("cap", self.assert_a_launch_file_at_its_cap_boots),
+                                             ("twice the cap", self.assert_a_launch_file_over_its_cap_powers_off)):
+                    with self.subTest(role, name=name, size=size):
+                        self.reset()
+                        become_the_role()
+                        boot_and_check(name)
+
+    def assert_a_launch_file_at_its_cap_boots(self, name):
+        cap = LAUNCH_FILE_CAPS[name]
+        write_a_launch_file(name, bytes(cap))
+        self.boot_tdx()
+        self.assertEqual((SYSROOT_LAUNCH_FILES / name).read_bytes(), bytes(cap))
+        staged_trust_anchor = (SYSROOT_LAUNCH_FILES / "trust-anchor.json").read_bytes()
+        self.assertEqual(SYSROOT_RTLOG.read_bytes(), jcs_rtlog(ROOTFS_EVENT, trust_anchor_event(staged_trust_anchor)))
+
+    def assert_a_launch_file_over_its_cap_powers_off(self, name):
+        cap = LAUNCH_FILE_CAPS[name]
+        self.assert_power_off_before_the_trust_anchor_event(
+            functools.partial(write_a_launch_file, name, bytes(2 * cap)), "a launch file is over its size cap")
+        self.assertEqual((INITRAMFS_LAUNCH_FILES / name).stat().st_size, cap + 1)
+
+    def test_unusable_opkeydata_iso_powers_off_before_the_trust_anchor_event(self):
+        not_accepted = "the opkeydata ISO holds a name the role does not accept"
+        not_regular = "a launch file is not a regular file"
+        listed_twice = "a name on the opkeydata ISO is listed twice"
+        cases = (  # name, change to the ISO, its disk or a shim, failed step
+            ("TA with a bootstrap token", adding_a_file_named("bootstrap-token"), not_accepted),
+            ("worker with an etcd.yaml", add_an_etcd_yaml_to_a_worker, not_accepted),
+            ("unlisted regular file", adding_a_file_named("unlisted-name"), not_accepted),
+            ("case variant of a launch file", adding_a_file_named("Trust-Anchor.json"), listed_twice),
+            ("hidden regular file", adding_a_file_named(".hidden-name"), not_accepted),
+            ("regular file named ..data", adding_a_file_named("..data"), not_accepted),
+            ("symlink named ..data", add_a_dot_dot_symlink_to_a_directory, not_accepted),
+            ("file ..Data beside directory ..data", adding_a_file_beside_a_directory("..Data", "..data"), listed_twice),
+            ("file ..data. beside directory ..data", adding_a_file_beside_a_directory("..data.", "..data"),
+             listed_twice),
+            ("Latin-1 case variant of a .. directory",
+             adding_a_file_beside_a_directory(os.fsdecode(b"..\xc9"), os.fsdecode(b"..\xe9")), listed_twice),
+            ("trust-anchor.json beside trust-anchor.json.", adding_a_file_named("trust-anchor.json."), listed_twice),
+            ("unlisted directory", (OPKEYDATA_ISO / "unlisted-directory").mkdir, not_accepted),
+            ("hidden directory", (OPKEYDATA_ISO / ".hidden-directory").mkdir, not_accepted),
+            ("nested secret volume directory", nest_a_secret_volume_directory_in_an_unlisted_directory,
+             not_accepted),
+            ("launch file is a symlink into ..data", replace_the_trust_anchor_with_a_symlink, not_regular),
+            ("launch file is a directory", replace_the_trust_anchor_with_a_directory, not_regular),
+            ("launch file is a fifo", replace_the_trust_anchor_with_a_fifo, not_regular),
+            ("no opkeydata disk", OPKEYDATA_DISKS.unlink, "no disk labelled opkeydata"),
+            ("two opkeydata disks", functools.partial(OPKEYDATA_DISKS.write_text, f"{OPKEYDATA_DISK}\n/dev/sr1\n"),
+             "not exactly one disk labelled opkeydata"),
+            ("ISO mount fails", Path("/opkeydata-mount-fails").touch, "mount the opkeydata ISO"),
+            ("copy fails", Path("/launch-file-copy-fails").touch, "copy a launch file"),
+            ("bind fails", Path("/launch-files-bind-fails").touch, "bind the launch files read-only"),
+            ("read-only remount fails", Path("/launch-files-read-only-fails").touch,
+             "bind the launch files read-only"),
+            ("ISO unmount fails", Path("/opkeydata-unmount-fails").touch, "unmount the opkeydata ISO"),
+        )
+        for case, break_the_launch_files, failed_step in cases:
+            with self.subTest(case):
+                self.reset()
+                self.assert_power_off_before_the_trust_anchor_event(break_the_launch_files, failed_step)
 
 if __name__ == "__main__":
     if not Path("/confos-test-root").is_file():
