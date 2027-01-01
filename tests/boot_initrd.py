@@ -35,7 +35,9 @@ LIBC = ctypes.CDLL(None, use_errno=True)
 MNT_DETACH = 2
 INOTIFY_IN_OPEN = 0x20
 SHIM_FILES = ("/veritysetup-calls", "/mount-calls", "/veritysetup-fails", "/run-mount-fails", "/erofs-mount-fails",
-              "/run-move-fails")
+              "/run-move-fails", "/scratch-calls", "/scratch-key-size-and-sha256", "/cryptsetup-fails", "/mkfs-fails",
+              "/state-mount-fails", "/scratch-key-removal-fails", "/overlay-mount-fails",
+              "/vdb-serial-after-veritysetup")
 BOOT_TIMEOUT_SECONDS = 60
 ROOT_HASH_LEAK_PROBE_CHARS = 16
 HOSTILE_BASH_ENV = Path("/tmp/hostile-bash-env")
@@ -67,6 +69,73 @@ def jcs_rtlog(*events):
 ROOTFS_WRITES = [(jcs_rtlog(ROOTFS_EVENT), [event_digest(*ROOTFS_EVENT)])]
 ROOT_P3 = root_hash_partition(ROOT_HASH)
 REJECTED_P3 = "root disk partition 3 is not 64 lowercase hex bytes and 4032 zeros"
+STATE_LISTS = Path("/image/usr/lib/confai/state.d")
+BASE_IMAGE_STATE_PATHS = ("var", "home", "root", "tmp")
+OWNER_OTHER_THAN_ROOT = (123, 456)
+SCRATCH_KEY = Path("/scratch.key")
+SCRATCH_CALLS = Path("/scratch-calls")
+SCRATCH_KEY_SIZE_AND_SHA256 = Path("/scratch-key-size-and-sha256")
+VDB_SERIAL_AFTER_VERITYSETUP = Path("/vdb-serial-after-veritysetup")
+NOT_A_DIRECTORY = "a state.d path is not a directory in the root"
+MOUNTS_UP_TO_THE_VERITY_ROOT = [
+    "-t proc proc /proc",
+    "-t sysfs sysfs /sys",
+    "-t devtmpfs devtmpfs /dev",
+    "-t tmpfs tmpfs /run -o mode=0755,size=20%,nr_inodes=800k,strictatime,nosuid,nodev",
+    "-t erofs -o ro /dev/mapper/root /sysroot",
+]
+
+
+def scratch_calls(disk):
+    return [
+        "cryptsetup open --batch-mode --type plain --cipher aes-xts-plain64 --key-size 512 "
+        f"-d {SCRATCH_KEY} {disk} scratch",
+        "mkfs.ext4 -q /dev/mapper/scratch",
+    ]
+
+
+def overlay_mount_call(index, path):
+    lower, upper, work = f"/sysroot/{path}", f"/state/{index}/upper", f"/state/{index}/work"
+    return f"-t overlay overlay -o lowerdir={lower},upperdir={upper},workdir={work} {lower}"
+
+
+def overlay_mount_calls(*paths):
+    return [overlay_mount_call(index, path) for index, path in enumerate(paths, start=1)]
+
+
+def write_the_base_image_state_list(*paths):
+    STATE_LISTS.mkdir(parents=True)
+    (STATE_LISTS / "00-base.conf").write_text("".join(f"{path}\n" for path in paths))
+    for path in paths:
+        Path("/image", path).mkdir(parents=True)
+
+
+def files_outside_the_host_usr():
+    for directory, subdirectories, files in os.walk("/"):
+        if directory == "/":
+            subdirectories.remove("usr")
+        for name in files:
+            path = Path(directory, name)
+            if path.is_file() and not path.is_symlink():
+                yield path
+
+
+def remove_the_state_lists():
+    shutil.rmtree(STATE_LISTS)
+
+
+def list_a_missing_path():
+    (STATE_LISTS / "50-profile.conf").write_text("opt/missing\n")
+
+
+def list_a_regular_file():
+    Path("/image/etc").mkdir()
+    Path("/image/etc/hostname").touch()
+    (STATE_LISTS / "50-profile.conf").write_text("etc/hostname\n")
+
+
+def sha256_of(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def read_or_none(path):
@@ -208,6 +277,7 @@ class BootInitrdTests(unittest.TestCase):
         Path("/proc/cmdline").write_text("console=ttyS0 roothash=measured\n")
         SYSRQ.write_text("")
         Path("/image/run").mkdir(parents=True, exist_ok=True)
+        write_the_base_image_state_list(*BASE_IMAGE_STATE_PATHS)
         self.registers = []
 
     def tearDown(self):
@@ -215,11 +285,13 @@ class BootInitrdTests(unittest.TestCase):
             register.stop()
         detach("/sysroot")
         detach("/run")
-        for directory in ("/sysroot", "/run", "/image", "/sys"):
+        detach("/state")
+        for directory in ("/sysroot", "/run", "/state", "/image", "/sys"):
             shutil.rmtree(directory, ignore_errors=True)
         for device in Path("/dev").glob("vd*"):
             device.unlink()
-        for record in (*SHIM_FILES, SWITCH_ROOT, SLEEP_SHIM, INIT_SLEPT, "/root-hash-partition", "/rtlog-digest.bin"):
+        for record in (*SHIM_FILES, SWITCH_ROOT, SLEEP_SHIM, INIT_SLEPT, SCRATCH_KEY, "/root-hash-partition",
+                       "/rtlog-digest.bin"):
             Path(record).unlink(missing_ok=True)
 
     def reset(self):
@@ -298,11 +370,9 @@ class BootInitrdTests(unittest.TestCase):
         self.assertEqual(Path("/veritysetup-calls").read_text(),
                          f"open /dev/vdb1 root /dev/vdb2 {ROOT_HASH}\n")
         self.assertEqual(Path("/mount-calls").read_text().splitlines(), [
-            "-t proc proc /proc",
-            "-t sysfs sysfs /sys",
-            "-t devtmpfs devtmpfs /dev",
-            "-t tmpfs tmpfs /run -o mode=0755,size=20%,nr_inodes=800k,strictatime,nosuid,nodev",
-            "-t erofs -o ro /dev/mapper/root /sysroot",
+            *MOUNTS_UP_TO_THE_VERITY_ROOT,
+            "-t ext4 /dev/mapper/scratch /state",
+            *overlay_mount_calls(*BASE_IMAGE_STATE_PATHS),
             "--move /run /sysroot/run",
         ])
         self.assertEqual(SYSROOT_RTLOG.read_bytes(), jcs_rtlog(ROOTFS_EVENT))
@@ -345,6 +415,114 @@ class BootInitrdTests(unittest.TestCase):
         register = extend(extend(bytes(48), rootfs_digest_from_the_init), vector_trust_anchor_digest)
         self.assert_without_fixture_bytes_in_the_message(register == bytes.fromhex(case["input"]["register"]),
                                                          "replay")
+
+    def test_scratch_disk_is_encrypted_formatted_and_mounted_at_state(self):
+        self.register(TDX_RTMR3)
+        self.attach_tdx_disks()
+        self.assert_booted(self.boot())
+        self.assertEqual(SCRATCH_CALLS.read_text().splitlines(), scratch_calls("/dev/vdc"))
+        self.assertTrue(Path("/sysroot/run/dbus").is_dir())
+        self.assertTrue(Path("/sysroot/var/log/journal").is_dir())
+
+    def test_boot_without_an_exact_scratch_serial_backs_the_state_with_a_tmpfs(self):
+        self.register(TDX_RTMR3)
+        self.attach("vda", "confai-scratch-old")
+        self.attach("vdb", "confai-rootfs", ROOT_P3)
+        self.attach("vdc", "")
+        Path("/sys/block/vdd").mkdir(parents=True)
+        self.assert_booted(self.boot())
+        self.assertEqual(Path("/mount-calls").read_text().splitlines(), [
+            *MOUNTS_UP_TO_THE_VERITY_ROOT,
+            "-t tmpfs tmpfs /state -o size=2G,nosuid,nodev",
+            *overlay_mount_calls(*BASE_IMAGE_STATE_PATHS),
+            "--move /run /sysroot/run",
+        ])
+        self.assertFalse(SCRATCH_CALLS.exists())
+
+    def test_first_scratch_disk_is_used_even_on_vda(self):
+        self.register(TDX_RTMR3)
+        self.attach("vda", "confai-scratch")
+        self.attach("vdb", "confai-rootfs", ROOT_P3)
+        self.attach("vdc", "confai-scratch")
+        self.assert_booted(self.boot())
+        self.assertEqual(SCRATCH_CALLS.read_text().splitlines(), scratch_calls("/dev/vda"))
+
+    def test_root_disk_that_turns_into_a_scratch_disk_powers_off_before_switch_root(self):
+        rtmr3 = self.register(TDX_RTMR3)
+        self.attach("vdb", "confai-rootfs", ROOT_P3)
+        VDB_SERIAL_AFTER_VERITYSETUP.write_text("confai-scratch\n")
+        self.assert_powered_off(self.boot(), failed_step="the root disk has serial confai-scratch",
+                                p3s_kept_out_of_output=[ROOT_P3])
+        self.assertFalse(SCRATCH_CALLS.exists())
+        self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
+
+    def test_state_tmpfs_that_cannot_be_mounted_powers_off_before_switch_root(self):
+        rtmr3 = self.register(TDX_RTMR3)
+        self.attach("vdb", "confai-rootfs", ROOT_P3)
+        Path("/state-mount-fails").touch()
+        self.assert_powered_off(self.boot(), failed_step="mount a tmpfs at /state", p3s_kept_out_of_output=[ROOT_P3])
+        self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
+
+    def test_each_boot_opens_the_scratch_disk_with_a_fresh_64_byte_key_and_leaves_no_copy(self):
+        keys_seen = []
+        for _ in range(2):
+            self.reset()
+            self.register(TDX_RTMR3)
+            self.attach_tdx_disks()
+            self.assert_booted(self.boot())
+            size, digest = SCRATCH_KEY_SIZE_AND_SHA256.read_text().split()
+            self.assertEqual(size, "64")
+            self.assertEqual([path for path in files_outside_the_host_usr() if sha256_of(path) == digest], [])
+            keys_seen.append(digest)
+        self.assertNotEqual(keys_seen[0], keys_seen[1])
+
+    def test_state_lists_skip_blank_comment_and_repeated_lines_and_accept_crlf_and_an_unterminated_end(self):
+        self.register(TDX_RTMR3)
+        self.attach_tdx_disks()
+        crlf_path, crlf_blank, crlf_comment, comment, repeated_base_path = (
+            b"srv\r\n", b"\r\n", b"# a comment\r\n", b"# a comment\n", b"var\n")
+        (STATE_LISTS / "50-one.conf").write_bytes(crlf_path + crlf_blank + crlf_comment + comment + repeated_base_path)
+        blank, unterminated_path = b"\n", b"opt/app"
+        (STATE_LISTS / "60-two.conf").write_bytes(blank + unterminated_path)
+        for path in ("srv", "opt/app"):
+            Path("/image", path).mkdir(parents=True)
+        self.assert_booted(self.boot())
+        overlays = [call for call in Path("/mount-calls").read_text().splitlines() if call.startswith("-t overlay ")]
+        self.assertEqual(overlays, overlay_mount_calls(*BASE_IMAGE_STATE_PATHS, "srv", "opt/app"))
+
+    def test_each_state_overlay_upper_takes_the_baked_mode_and_owner(self):
+        self.register(TDX_RTMR3)
+        self.attach_tdx_disks()
+        (STATE_LISTS / "50-profile.conf").write_text("opt/app\n")
+        Path("/image/opt/app").mkdir(parents=True)
+        Path("/image/root").chmod(0o700)
+        Path("/image/tmp").chmod(0o1777)
+        Path("/image/opt/app").chmod(0o750)
+        os.chown("/image/opt/app", *OWNER_OTHER_THAN_ROOT)
+        self.assert_booted(self.boot())
+        for index, path in enumerate((*BASE_IMAGE_STATE_PATHS, "opt/app"), start=1):
+            with self.subTest(path):
+                baked, upper = Path("/image", path).stat(), Path(f"/state/{index}/upper").stat()
+                self.assertEqual((stat.S_IMODE(upper.st_mode), upper.st_uid, upper.st_gid),
+                                 (stat.S_IMODE(baked.st_mode), baked.st_uid, baked.st_gid))
+
+    def test_missing_or_unusable_state_lists_power_off_before_switch_root(self):
+        cases = (  # name, change to the root image, failed step
+            ("no state.d list", remove_the_state_lists, "no /usr/lib/confai/state.d/*.conf in the root"),
+            ("listed path is missing", list_a_missing_path, NOT_A_DIRECTORY),
+            ("listed path is a regular file", list_a_regular_file, NOT_A_DIRECTORY),
+        )
+        for case, change_the_root, failed_step in cases:
+            with self.subTest(case):
+                self.reset()
+                rtmr3 = self.register(TDX_RTMR3)
+                self.attach_tdx_disks()
+                change_the_root()
+                booted = self.boot()
+                self.assert_powered_off(booted, failed_step=failed_step, p3s_kept_out_of_output=[ROOT_P3])
+                for listed in ("opt/missing", "etc/hostname", "50-profile.conf"):
+                    self.assertNotIn(listed, booted.stdout)
+                self.assertEqual(rtmr3.writes, ROOTFS_WRITES)
 
     def test_root_disk_that_attaches_late_boots_like_a_present_one(self):
         present = self.observe_tdx_boot_with_every_disk_present()
@@ -450,6 +628,11 @@ class BootInitrdTests(unittest.TestCase):
             ("dm-verity open fails", "/veritysetup-fails", "dm-verity open of the root disk"),
             ("root mount fails", "/erofs-mount-fails", "mount the verity root"),
             ("/run move fails", "/run-move-fails", "move /run into the root"),
+            ("scratch open fails", "/cryptsetup-fails", "open the scratch disk"),
+            ("scratch key removal fails", "/scratch-key-removal-fails", "remove the scratch key"),
+            ("scratch format fails", "/mkfs-fails", "format the scratch disk"),
+            ("scratch mount fails", "/state-mount-fails", "mount the scratch disk at /state"),
+            ("state overlay mount fails", "/overlay-mount-fails", "mount a state overlay"),
         )
         for case, failing_shim, failed_step in cases:
             with self.subTest(case):
