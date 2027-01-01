@@ -92,6 +92,7 @@ verifiers can `cargo install` just the measurement tool.
 | Dir | Produces |
 |---|---|
 | `base/` | Builds the Ubuntu root into an erofs+verity disk and UKI. Its configuration defines the filesystem content, GPT layout, and shipped `dev`, `attest`, `attest-gpu`, `gpu`, and `ssh` profiles. |
+| `boot-initrd/` | Early-boot environment for the `boot-ta` and `boot-worker` UKIs. `mkosi.extra/init` finds the `confai-rootfs` disk, records its root hash as the first runtime-log event, then opens its verity root. |
 | `initrd/` | Builds the minimal early-boot environment. `mkosi.extra/init` opens the verity root, mounts declared state overlays, and detects and encrypts an optional scratch disk. |
 | `kernel-builder/` | A tools-tree image in which the guest kernel is compiled, isolating the toolchain from the host for reproducibility |
 

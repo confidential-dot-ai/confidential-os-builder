@@ -38,10 +38,12 @@ done
 if [ -d /usr/lib64 ]; then
     ln -s usr/lib64 "$fixture_root/lib64"
 fi
-touch "$fixture_root/confos-test-root" "$fixture_root/dev/null" "$fixture_root/dev/zero"
+touch "$fixture_root/confos-test-root" "$fixture_root/dev/null" "$fixture_root/dev/zero" "$fixture_root/dev/full"
 mount --bind /dev/null "$fixture_root/dev/null"
 mount --bind /dev/zero "$fixture_root/dev/zero"
+mount --bind /dev/full "$fixture_root/dev/full"
 cp mkosi/boot-initrd/mkosi.extra/init "$fixture_root/init-under-test"
+cp tests/fixtures/attestation-spec/rtlog.json "$fixture_root/rtlog-vectors.json"
 cp tests/boot_initrd.py "$fixture_root/tests.py"
 
 cat > "$fixture_root/usr/sbin/veritysetup" <<'SHIM'
@@ -56,6 +58,9 @@ printf '%s\n' "$*" >> /mount-calls
 case "$*" in
     "-t proc proc /proc"|"-t sysfs sysfs /sys"|"-t devtmpfs devtmpfs /dev")
         exit 0 ;;
+    "-t tmpfs tmpfs /run "*)
+        if [ -e /run-mount-fails ]; then exit 1; fi
+        exec /usr/bin/mount "$@" ;;
     "-t erofs -o ro /dev/mapper/root /sysroot")
         if [ -e /erofs-mount-fails ]; then exit 1; fi
         /usr/bin/mount --bind /image /sysroot
