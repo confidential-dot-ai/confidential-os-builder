@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run with root on Linux. Runs the boot initrd's init in a disposable chroot with mount, dm-verity and switch_root shims.
+# Run with root on Linux. Runs the boot initrd's init in a disposable chroot with mount, dm-verity, dm-crypt, mkfs, rm and switch_root shims.
 set -euo pipefail
 test_script=$(realpath "${BASH_SOURCE[0]}")
 cd "$(dirname "$test_script")/.."
@@ -38,8 +38,10 @@ done
 if [ -d /usr/lib64 ]; then
     ln -s usr/lib64 "$fixture_root/lib64"
 fi
-touch "$fixture_root/confos-test-root" "$fixture_root/dev/null" "$fixture_root/dev/zero" "$fixture_root/dev/full"
+touch "$fixture_root/confos-test-root" "$fixture_root/dev/null" "$fixture_root/dev/zero" "$fixture_root/dev/full" \
+    "$fixture_root/dev/urandom"
 mount --bind /dev/null "$fixture_root/dev/null"
+mount --bind /dev/urandom "$fixture_root/dev/urandom"
 mount --bind /dev/zero "$fixture_root/dev/zero"
 mount --bind /dev/full "$fixture_root/dev/full"
 cp mkosi/boot-initrd/mkosi.extra/init "$fixture_root/init-under-test"
@@ -49,6 +51,7 @@ cp tests/boot_initrd.py "$fixture_root/tests.py"
 cat > "$fixture_root/usr/sbin/veritysetup" <<'SHIM'
 #!/bin/bash -p
 printf '%s\n' "$*" >> /veritysetup-calls
+if [ -e /vdb-serial-after-veritysetup ]; then cp /vdb-serial-after-veritysetup /sys/block/vdb/serial; fi
 if [ -e /veritysetup-fails ]; then exit 1; fi
 SHIM
 cat > "$fixture_root/usr/sbin/mount" <<'SHIM'
@@ -68,9 +71,34 @@ case "$*" in
     "--move /run /sysroot/run")
         if [ -e /run-move-fails ]; then exit 1; fi
         exec /usr/bin/mount "$@" ;;
+    "-t ext4 /dev/mapper/scratch /state")
+        if [ -e /state-mount-fails ]; then exit 1; fi
+        exec /usr/bin/mount -t tmpfs scratch-stand-in /state ;;
+    "-t tmpfs tmpfs /state "*)
+        if [ -e /state-mount-fails ]; then exit 1; fi
+        exec /usr/bin/mount "$@" ;;
+    "-t overlay overlay "*)
+        if [ -e /overlay-mount-fails ]; then exit 1; fi
+        exec /usr/bin/mount "$@" ;;
     *)
         exec /usr/bin/mount "$@" ;;
 esac
+SHIM
+cat > "$fixture_root/usr/sbin/cryptsetup" <<'SHIM'
+#!/bin/bash -p
+printf 'cryptsetup %s\n' "$*" >> /scratch-calls
+echo "$(wc -c < /scratch.key) $(sha256sum < /scratch.key | cut -d' ' -f1)" > /scratch-key-size-and-sha256
+if [ -e /cryptsetup-fails ]; then exit 1; fi
+SHIM
+cat > "$fixture_root/usr/sbin/mkfs.ext4" <<'SHIM'
+#!/bin/bash -p
+printf 'mkfs.ext4 %s\n' "$*" >> /scratch-calls
+if [ -e /mkfs-fails ]; then exit 1; fi
+SHIM
+cat > "$fixture_root/usr/sbin/rm" <<'SHIM'
+#!/bin/bash -p
+if [ -e /scratch-key-removal-fails ] && [ "$*" = /scratch.key ]; then exit 1; fi
+exec /usr/bin/rm "$@"
 SHIM
 cat > "$fixture_root/usr/sbin/switch_root" <<'SHIM'
 #!/bin/bash -p

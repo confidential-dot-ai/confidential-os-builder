@@ -6,6 +6,12 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 TDX_RTMR3=/sys/devices/virtual/misc/tdx_guest/measurements/rtmr3:sha384
 SNP_KMR0=/sys/class/misc/sev-guest/measurements/mr0:sha384
 ROOT_SERIAL=confai-rootfs
+SCRATCH_SERIAL=confai-scratch
+SCRATCH_KEY=/scratch.key
+STATE_RAM_SIZE=2G
+STATE_LISTS=/sysroot/usr/lib/confai/state.d
+STATE_PATHS=""
+STATE_INDEX=0
 DEVICE_WAIT_SECONDS=30
 RTLOG_DIR=/run/confai-rtlog
 RTLOG_EVENTS=""
@@ -37,12 +43,16 @@ select_register() {
     power_off "no writable TDX RTMR[3] or SNP KMR[0]"
 }
 
-virtio_root_disks() {
+virtio_disks_with_serial() {
     for sysdev in /sys/block/vd*; do
-        if [ "$(cat "$sysdev/serial" 2>/dev/null || true)" = "$ROOT_SERIAL" ]; then
+        if [ "$(cat "$sysdev/serial" 2>/dev/null || true)" = "$1" ]; then
             echo "/dev/${sysdev##*/}"
         fi
     done
+}
+
+virtio_root_disks() {
+    virtio_disks_with_serial "$ROOT_SERIAL"
 }
 
 root_disk_attached() {
@@ -90,6 +100,101 @@ mount_verity_root() {
     mount -t erofs -o ro /dev/mapper/root /sysroot || power_off "mount the verity root"
 }
 
+first_scratch_disk() {
+    local disks
+    disks=$(virtio_disks_with_serial "$SCRATCH_SERIAL")
+    echo "${disks%%$'\n'*}"
+}
+
+# INVARIANT: the scratch key lives only in the initramfs root.
+open_scratch_disk_with_a_fresh_key() {
+    head -c 64 /dev/urandom > "$SCRATCH_KEY" || power_off "generate the scratch key"
+    cryptsetup open --batch-mode --type plain --cipher aes-xts-plain64 --key-size 512 \
+        -d "$SCRATCH_KEY" "$1" scratch || power_off "open the scratch disk"
+    rm "$SCRATCH_KEY" || power_off "remove the scratch key"
+}
+
+mount_fresh_encrypted_scratch() {
+    open_scratch_disk_with_a_fresh_key "$1"
+    mkfs.ext4 -q /dev/mapper/scratch || power_off "format the scratch disk"
+    mount -t ext4 /dev/mapper/scratch /state || power_off "mount the scratch disk at /state"
+}
+
+mount_state_in_ram() {
+    mount -t tmpfs tmpfs /state -o "size=$STATE_RAM_SIZE,nosuid,nodev" || power_off "mount a tmpfs at /state"
+}
+
+mount_state_backing() {
+    local scratch_disk
+    scratch_disk=$(first_scratch_disk)
+    [ "$scratch_disk" != "$ROOT_DISK" ] || power_off "the root disk has serial $SCRATCH_SERIAL"
+    mkdir -p /state || power_off "create /state"
+    if [ -n "$scratch_disk" ]; then
+        mount_fresh_encrypted_scratch "$scratch_disk"
+    else
+        mount_state_in_ram
+    fi
+}
+
+# The merged overlay takes its mode and owner from the upper directory.
+copy_mode_and_owner() {
+    chmod --reference="$1" "$2" || power_off "copy the mode of a state path"
+    chown --reference="$1" "$2" || power_off "copy the owner of a state path"
+}
+
+mount_state_overlay() {
+    local path=/sysroot/$1 upper=/state/$2/upper work=/state/$2/work
+    [ -d "$path" ] || power_off "a state.d path is not a directory in the root"
+    mkdir -p "$upper" "$work" || power_off "create state overlay directories"
+    copy_mode_and_owner "$path" "$upper"
+    mount -t overlay overlay -o "lowerdir=$path,upperdir=$upper,workdir=$work" "$path" \
+        || power_off "mount a state overlay"
+}
+
+is_blank_or_comment() {
+    [ -z "$1" ] || [[ "$1" == \#* ]]
+}
+
+is_listed_already() {
+    [[ " $STATE_PATHS " == *" $1 "* ]]
+}
+
+# INVARIANT: each distinct state path gets its own /state/N upper and work directories.
+mount_next_state_overlay() {
+    STATE_PATHS="$STATE_PATHS $1"
+    STATE_INDEX=$((STATE_INDEX + 1))
+    mount_state_overlay "$1" "$STATE_INDEX"
+}
+
+mount_overlays_listed_in() {
+    local contents line path
+    contents=$(cat "$1") || power_off "read a state.d list"
+    while read -r line; do
+        path=${line%$'\r'}
+        if is_blank_or_comment "$path" || is_listed_already "$path"; then continue; fi
+        mount_next_state_overlay "$path"
+    done <<< "$contents"
+}
+
+mount_state_overlays() {
+    local lists list
+    shopt -s nullglob
+    lists=("$STATE_LISTS"/*.conf)
+    shopt -u nullglob
+    [ "${#lists[@]}" -gt 0 ] || power_off "no /usr/lib/confai/state.d/*.conf in the root"
+    for list in "${lists[@]}"; do
+        mount_overlays_listed_in "$list"
+    done
+}
+
+create_dbus_socket_directory() {
+    mkdir -p /run/dbus || power_off "create /run/dbus"
+}
+
+create_persistent_journal_directory() {
+    mkdir -p /sysroot/var/log/journal || power_off "create /var/log/journal"
+}
+
 mount_run() {
     mkdir -p /run || power_off "create /run"
     mount -t tmpfs tmpfs /run -o mode=0755,size=20%,nr_inodes=800k,strictatime,nosuid,nodev \
@@ -128,5 +233,9 @@ read_root_hash
 mount_run
 record_event rootfs "$ROOT_HASH"
 mount_verity_root
+mount_state_backing
+mount_state_overlays
+create_dbus_socket_directory
+create_persistent_journal_directory
 mount --move /run /sysroot/run || power_off "move /run into the root"
 exec switch_root /sysroot /sbin/init || power_off "exec switch_root"
