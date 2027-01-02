@@ -422,5 +422,65 @@ class GpuMetricsTests(unittest.TestCase):
         self.assertFalse([field for field in fields if field.startswith("DCGM_FI_PROF_")])
 
 
+class ConsoleGettyTests(unittest.TestCase):
+    FINALIZE = ROOT / "mkosi/base/mkosi.finalize"
+    GETTYS = ("getty@tty1", "autovt@tty2", "serial-getty@hvc0", "serial-getty@ttyS0", "console-getty", "container-getty@0")
+    GENERATOR = "etc/systemd/system-generators/systemd-getty-generator"
+    TTY1_WANTS = "etc/systemd/system/getty.target.wants/getty@tty1.service"
+
+    def finalize(self, profiles):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.install_vendor_gettys(root / "usr/lib/systemd/system")
+        (root / self.TTY1_WANTS).parent.mkdir(parents=True)
+        (root / self.TTY1_WANTS).symlink_to("/usr/lib/systemd/system/getty@.service")
+        self.run_finalize(root, profiles)
+        return root
+
+    def run_finalize(self, root, profiles):
+        """mkosi leaves PROFILES unset when no profile is enabled; None runs it that way."""
+        env = {k: v for k, v in os.environ.items() if k != "PROFILES"} | {"BUILDROOT": str(root)}
+        if profiles is not None:
+            env["PROFILES"] = profiles
+        subprocess.run(["bash", str(self.FINALIZE)], env=env, check=True, capture_output=True, text=True)
+
+    @staticmethod
+    def install_vendor_gettys(units):
+        """Stand-ins for the units the systemd package ships; autovt@ is its alias of getty@."""
+        units.mkdir(parents=True)
+        for unit in ("getty@", "serial-getty@", "console-getty", "container-getty@"):
+            (units / f"{unit}.service").write_text("[Service]\nExecStart=/sbin/agetty\n[Install]\nWantedBy=getty.target\n")
+        (units / "autovt@.service").symlink_to("getty@.service")
+
+    @staticmethod
+    def state(root, unit):
+        return subprocess.run(["systemctl", f"--root={root}", "is-enabled", f"{unit}.service"],
+                              capture_output=True, text=True).stdout.strip()
+
+    def test_no_getty_can_start_outside_the_dev_profile(self):
+        for profiles in (None, "", "attest", "attest ta", "gpu attest-gpu worker pod", "general-purpose ssh attest", "devel"):
+            with self.subTest(profiles=profiles):
+                root = self.finalize(profiles)
+                self.assertEqual(os.readlink(root / self.GENERATOR), "/dev/null")
+                self.assertEqual({unit: self.state(root, unit) for unit in self.GETTYS},
+                                 dict.fromkeys(self.GETTYS, "masked"))
+                self.assertFalse((root / self.TTY1_WANTS).parent.exists())
+
+    def test_a_file_at_a_mask_path_fails_the_build(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "etc/systemd/system").mkdir(parents=True)
+        (root / "etc/systemd/system/getty@.service").write_text("[Service]\nExecStart=/sbin/agetty\n")
+        with self.assertRaises(subprocess.CalledProcessError) as failed:
+            self.run_finalize(root, "attest")
+        self.assertIn("getty@.service", failed.exception.stderr)
+
+    def test_dev_profile_keeps_its_gettys(self):
+        for profiles in ("dev", "attest dev", "dev ssh"):
+            with self.subTest(profiles=profiles):
+                root = self.finalize(profiles)
+                self.assertFalse((root / self.GENERATOR).is_symlink())
+                self.assertEqual({unit: self.state(root, unit) for unit in self.GETTYS},
+                                 {**dict.fromkeys(self.GETTYS, "disabled"), "getty@tty1": "enabled"})
+
+
 if __name__ == "__main__":
     unittest.main()

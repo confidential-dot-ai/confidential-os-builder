@@ -30,6 +30,14 @@ a warning.
   `LockPersonality=` and `RestrictRealtime=`. It still runs as root, now with
   only `CAP_CHOWN`.
   **Alters measurements** of every image built with `--profile attest`.
+- Images built without `--profile dev` do not start a getty:
+  `mkosi.finalize` masks `systemd-getty-generator` and the `getty@` (with
+  its alias `autovt@`), `serial-getty@`, `console-getty` and
+  `container-getty@` units.
+  The host does not get a `login:` prompt on hvc0 and cannot type into
+  `agetty` on hvc0, tty1 or a serial console. Dev images keep their gettys
+  and autologin.
+  **Alters measurements** of every image except dev images.
 
 ## [0.10.0] — 2026-12-27
 
