@@ -26,6 +26,7 @@ concurrency:
 jobs:
   watch:
     runs-on: ubuntu-latest
+    environment: pin-watch-app
     steps:
       - name: Create pin-watch GitHub App token
         id: pin-watch-app-token

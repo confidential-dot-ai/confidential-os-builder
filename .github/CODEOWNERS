@@ -1,0 +1,7 @@
+# Code that the jobs in the pin-watch-app environment run, with the release App key.
+/.github/ @confidential-dot-ai/confos-code-owners
+/kernel/version @confidential-dot-ai/confos-code-owners
+# A version rise in Cargo.toml tags a release; these files also set what it builds.
+/Cargo.toml @confidential-dot-ai/confos-code-owners
+/Cargo.lock @confidential-dot-ai/confos-code-owners
+/dist-workspace.toml @confidential-dot-ai/confos-code-owners

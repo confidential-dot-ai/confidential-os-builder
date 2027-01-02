@@ -32,6 +32,7 @@ concurrency:
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    environment: pin-watch-app
     env:
       VERSION: ${{ inputs.version }}
     steps:
