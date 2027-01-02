@@ -1,10 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{
-    base_config_dir, forced_build_args, human_size, image_content_args, stage_build,
-    RemoveDirOnDrop,
-};
+use super::staging::{stage_build, RemoveDirOnDrop};
+use super::{base_config_dir, forced_build_args, human_size, image_content_args};
 use crate::{kernel_cache, tools, BuildArgs};
 
 /// Build the profile composition as a directory tree with mkosi and pack it
