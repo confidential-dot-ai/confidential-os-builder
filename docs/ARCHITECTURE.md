@@ -35,6 +35,7 @@ bin/confos build
 | `main.rs` | clap entry point; subcommand dispatch |
 | `lib.rs` | Shared argument structs and `BuildPlatform` (snp/tdx/both) |
 | `commands/build.rs` | The pipeline above. Per-build file injections (cloud-init, `--extra`, dev-profile console) go into a temporary `mkosi.local/` overlay removed by an RAII guard; the mkosi initrd has its gzip timestamp normalized and is written as `initrd.img`, whose exact bytes feed the UKI and both measurement paths |
+| `commands/build/root_disk.rs` | `--root-disk`: runs steps 1 and 3 with mkosi `--format=directory --bootable=no` and packs the tree into `rootfs.raw` with `confos rootfs` |
 | `commands/kernel.rs` | Kernel build orchestration and cache check; compile the trusted ASL with the pinned tools tree and apply the version-specific AML enforcement patch before kernel configuration/compilation |
 | `commands/kernel/tools_tree.rs` | The kernel-builder tools tree: rebuild stamp, input digest and mkosi call. CI's tools cache keys hash this file, not `kernel.rs` |
 | `commands/run.rs` | Boot an output dir in QEMU |

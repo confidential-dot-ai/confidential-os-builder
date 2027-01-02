@@ -32,7 +32,7 @@ enum Commands {
     /// Fetch, patch and stage the pinned kernel source without building it (internal)
     #[command(hide = true)]
     KernelSource(KernelSourceArgs),
-    /// Build base image with dm-verity, UKI, and IGVM for measured boot
+    /// Build a measured VM image, or with --root-disk only a read-only root disk
     Build(Box<BuildArgs>),
     /// Build a read-only root disk with dm-verity from a prepared tree
     Rootfs(rootfs::Args),

@@ -281,6 +281,11 @@ pub struct BuildArgs {
     /// repo's tree by hand. Repeatable.
     #[arg(long = "sync-input", value_name = "NAME=VALUE", value_parser = parse_sync_input)]
     pub sync_inputs: Vec<SyncInput>,
+
+    /// Build only `output/<NAME>/rootfs.raw`: the image tree of the selected profiles,
+    /// packed by `confos rootfs` under sudo. Rejects --platform, --skip-igvm, --memory and --smp.
+    #[arg(long, conflicts_with_all = ["platform", "skip_igvm", "memory", "smp"])]
+    pub root_disk: bool,
 }
 
 /// A `--sync-input NAME=VALUE` pair, split and validated by clap so a bad

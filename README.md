@@ -125,7 +125,7 @@ mkosi directly.
 
 ### `confos build` — build a VM image
 
-Produces `output/<name>/{disk.raw, uki.efi, manifest.json, roothash}` and (unless `--platform tdx`/`--skip-igvm`) one `guest-smp<N>.igvm` per `--smp` value.
+Produces `output/<name>/{disk.raw, uki.efi, manifest.json, roothash}` and (unless `--platform tdx`/`--skip-igvm`) one `guest-smp<N>.igvm` per `--smp` value. With `--root-disk` it produces only `output/<name>/rootfs.raw` (see [`confos rootfs`](#confos-rootfs--build-a-separate-read-only-root-disk)) and clears the rest of `output/<name>/`.
 
 One build at a time per checkout: builds stage into shared paths (`mkosi.local/`, `mkosi.profiles/`, `mkosi.output/`, `output/`), so `confos build` holds an exclusive lock on `.confos-build.lock` for the run and a second build in the same checkout exits immediately rather than corrupting the first. To build two images at once, use two checkouts. The lock is released by the kernel when the process ends, so a hard-killed build leaves nothing to clean up by hand — the next build clears what it staged.
 
@@ -145,6 +145,7 @@ confos build [OPTIONS] [NAME]
 | `--profile <NAME>` | (none) | Enable a shipped or externally staged mkosi profile. Repeatable and composable (`--profile attest --profile ssh`). Shipped profiles: `dev` adds passwordless serial-root autologin and `console=ttyS0` while keeping the production root layout; pair it with `--kernel-config-fragment kernel/dev.config`, and never deploy it because the host controls the serial port. `attest` adds the digest-pinned attestation-api service. `ssh` adds OpenSSH; its host keys regenerate on the unattested `/etc/ssh` state overlay. `gpu` and `attest-gpu` add the NVIDIA stack and GPU-capable attestation. `general-purpose` provides opt-in mutable packages/containers and open networking; compose with `ssh`, `attest` and `kernel/general-purpose.config`. `general-purpose-gpu` adds NVIDIA/CUDA/NCCL to that shared profile; compose with `general-purpose`, `gpu`, `attest-gpu`, `ssh` and `kernel/general-purpose-gpu.config` (see [General-purpose images](docs/GENERAL-PURPOSE.md)). The c8s profile lives in the c8s repository and is staged with `--profile-dir` (see [docs/C8S-IMAGE.md](docs/C8S-IMAGE.md)). Every profile changes the image measurement. |
 | `--profile-dir <DIR>` | (none) | Enable an mkosi profile that lives **outside** this repo, so a consumer repo can own its image profile while confos stays the builder. `DIR` must contain an `mkosi.conf`; it is copied to `mkosi/base/mkosi.profiles/<basename>/` for the build's duration and enabled as if passed via `--profile <basename>`, then removed. Repeatable. The basename is load-bearing — sync hooks that self-reference their own profile path (`$SRCDIR/mkosi.profiles/<name>/…`) only resolve if the directory keeps the name they were written for — and it must not collide with a shipped profile. Naming the same basename in `--profile` too pins its position in the config-merge order. The directory must be self-contained: symlinks and relative `Include=` paths in its config tree that leave it are rejected, since staging re-parents both (links under its own `mkosi.extra/` are exempt — those resolve inside the built image). The root is immutable at runtime; if the profile's workload writes anywhere outside `/var`, `/home`, `/root`, `/tmp` (rke2's `/etc/rancher`, say), declare each such directory — which must already exist in the image — one per line in `mkosi.extra/usr/lib/confai/state.d/<NN-name>.conf`, and the initrd gives it an ephemeral writable overlay. Changes the image measurement exactly as an in-tree profile would. |
 | `--sync-input <NAME=VALUE>` | (none) | Write `VALUE` (newline-terminated) to `mkosi/base/mkosi.local/.confos-sync-inputs/<NAME>` before the build, for a profile's `mkosi.sync` hook to read. mkosi runs under `sudo` with a stripped environment, so this is the sanctioned way to hand a profile a build-time value (e.g. a component git ref) without hand-editing files in this repo. Repeatable; `NAME` must match `[A-Za-z0-9_-]+`. The files are removed after the build, and a leftover from an interrupted build is cleared by the next one rather than silently reused. |
+| `--root-disk` | off | Build the image tree of the selected profiles as a directory and pack it with `confos rootfs` under `sudo` into `rootfs.raw`. Rejects `--platform`, `--skip-igvm`, `--memory` and `--smp`; the firmware flags are accepted and unused. |
 | `--platform <snp\|tdx\|both>` | `both` | Which confidential-VM platform(s) to measure for. `both` emits both `snp_variants[]` IGVM measurements AND a singleton `tdx` measurement block. `snp` is IGVM-only. `tdx` skips IGVM and only computes the TDX registers. The same UKI + disk artifacts feed both measurement paths. |
 | `--skip-igvm` | off | DEPRECATED — accepted as an alias for `--platform tdx` so older shell wrappers keep working. The combination `--skip-igvm --platform snp` is rejected (it asks for an SNP launch digest while also opting out of IGVM generation). |
 | `--firmware <PATH>` | `output/OVMF.fd` (env: `CONFOS_FIRMWARE`) | OVMF firmware binary used for SNP launch. Must be confos's edk2 build with the `IgvmHobArea` region (region type 0x200) — IGVM construction injects UKI/shim/cert bytes into that area. Ubuntu's stock OVMF does not have this region and will fail IGVM build. |
@@ -180,7 +181,10 @@ confos build myimage \
 confos rootfs <tree> <output.raw>
 ```
 
-Supply a prepared guest filesystem tree. Choose a new output path outside
+Supply a prepared guest filesystem tree, or build one from profiles with
+`confos build --root-disk`. For the boot initrd, the tree needs
+`usr/lib/confai/state.d/00-base.conf` as a regular file, or the guest powers
+off. Only `confos build --root-disk` checks for it. Choose a new output path outside
 that tree, on a filesystem that supports hard links; the disk is staged
 beside the output. The partition definitions and `systemd-repart`'s
 temporary files, including its full copy of the tree, live in a private
@@ -194,7 +198,8 @@ Linux build host (tested with systemd 259 and erofs-utils 1.9). Use the same
 tool versions, input tree (including ownership and permissions) and `TMPDIR`
 filesystem type for repeatable builds: repart stages the root directory
 there, and its extended attributes reach the image in that filesystem's
-order.
+order. `confos build --root-disk` runs this under `sudo`, which by default
+does not pass `TMPDIR` through, so the copy goes to `/tmp`.
 
 Boot it with a `boot-ta` or `boot-worker` UKI whose base initrd is built from
 `mkosi/boot-initrd`. Attach the disk read-only with virtio-blk serial
