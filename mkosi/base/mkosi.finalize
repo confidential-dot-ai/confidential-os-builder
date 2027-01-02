@@ -14,6 +14,16 @@ fi
 # already placed a file, directory, or symlink there instead of hiding it.
 ln -sT ../run/confai "$BUILDROOT/etc/confai"
 
+# INVARIANT: outside the dev profile, agetty does not run on any console.
+if [[ " ${PROFILES-} " != *" dev "* ]]; then
+    mkdir -p "$BUILDROOT/etc/systemd/system-generators"
+    ln -sT /dev/null "$BUILDROOT/etc/systemd/system-generators/systemd-getty-generator"
+    for unit in getty@ serial-getty@ console-getty container-getty@; do
+        ln -sT /dev/null "$BUILDROOT/etc/systemd/system/$unit.service"
+    done
+    rm -rf "$BUILDROOT/etc/systemd/system/getty.target.wants"
+fi
+
 # A singleton datasource list enables discovery even without a seed.
 # Disable those images at build time. Preserve any profile-owned disable
 # marker when a complete seed exists; empty seed files are valid.

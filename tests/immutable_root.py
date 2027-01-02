@@ -19,6 +19,10 @@ SEED = Path("/var/lib/cloud/seed/nocloud")
 DISABLED = Path("/etc/cloud/cloud-init.disabled")
 BAKED = b"#cloud-config\nruncmd: [echo baked]\n"
 HOSTILE = b"#cloud-config\nruncmd: [echo host-supplied]\n"
+GETTY_MASKS = [Path("/etc/systemd/system-generators/systemd-getty-generator")] + [
+    Path(f"/etc/systemd/system/{unit}.service")
+    for unit in ("getty@", "serial-getty@", "console-getty", "container-getty@")
+]
 
 
 def run(*args, **kwargs):
@@ -39,6 +43,9 @@ class CloudInitPolicyTests(unittest.TestCase):
                 shutil.rmtree(directory)
         DISABLED.unlink(missing_ok=True)
         Path("/etc/confai").unlink(missing_ok=True)
+        for mask in GETTY_MASKS:
+            mask.unlink(missing_ok=True)
+        Path("/etc/systemd/system").mkdir(parents=True, exist_ok=True)
         SEED.mkdir(parents=True)
 
     def seed(self, files=("user-data", "meta-data"), empty=False):
