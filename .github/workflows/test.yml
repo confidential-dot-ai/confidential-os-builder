@@ -100,6 +100,18 @@ jobs:
             - name: Test seed isolation and state overlays
               run: sudo tests/immutable-root.sh
 
+    boot-initrd:
+        name: Boot initrd init regression tests
+        # The init runs with this runner's tools; keep it on the image's Ubuntu release.
+        runs-on: ubuntu-26.04
+        timeout-minutes: 15
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: Run the init in a disposable root
+              run: sudo tests/boot-initrd.sh
+
     trusted-aml:
         name: Test kernel AML enforcement
         # host-deps pins apt to this runner's codename in the snapshot; keep it resolute.
