@@ -416,6 +416,8 @@ struct StagedBuild {
     profiles: Vec<String>,
     _profile_dirs: Vec<RemoveDirOnDrop>,
     _mkosi_local: RemoveDirOnDrop,
+    // INVARIANT: after `_mkosi_local`, so it drops only once the staging is removed.
+    _staging_marker: StagingMarker,
     // INVARIANT: the last field, so the lock is released after the guards above unstage.
     _build_lock: fs_err::File,
 }
@@ -424,6 +426,7 @@ struct StagedBuild {
 fn stage_build(args: &BuildArgs) -> anyhow::Result<StagedBuild> {
     validate_image_inputs(args)?;
     let build_lock = lock_checkout(Path::new(BUILD_LOCK))?;
+    let staging_marker = mark_staging(Path::new(MKOSI_LOCAL_MARKER), Path::new(MKOSI_LOCAL))?;
     let mkosi_local = stage_mkosi_local(args)?;
     tools::resolve_mkosi()?;
     let output = fresh_output_dir(Path::new("output"), &args.name)?;
@@ -437,6 +440,7 @@ fn stage_build(args: &BuildArgs) -> anyhow::Result<StagedBuild> {
         profiles,
         _profile_dirs: profile_dirs,
         _mkosi_local: mkosi_local,
+        _staging_marker: staging_marker,
         _build_lock: build_lock,
     })
 }
@@ -471,7 +475,7 @@ fn validate_image_inputs(args: &BuildArgs) -> anyhow::Result<()> {
 /// Stage `--sync-input` and `--extra` under `mkosi.local/`, removed when the guard drops.
 fn stage_mkosi_local(args: &BuildArgs) -> anyhow::Result<RemoveDirOnDrop> {
     // Keeps operator prep from bin/confos-fetch-<NAME>; the guard removes the dir after the build.
-    let mkosi_local = PathBuf::from("mkosi/base/mkosi.local");
+    let mkosi_local = PathBuf::from(MKOSI_LOCAL);
     write_sync_inputs(&mkosi_local, &args.sync_inputs)?;
 
     let guard = RemoveDirOnDrop {
@@ -484,6 +488,51 @@ fn stage_mkosi_local(args: &BuildArgs) -> anyhow::Result<RemoveDirOnDrop> {
         copy_tree(extra, &mkosi_local_extra)?;
     }
     Ok(guard)
+}
+
+/// Mark `staged` as holding this build's injections, refusing an unfinished build's leftovers.
+fn mark_staging(marker: &Path, staged: &Path) -> anyhow::Result<StagingMarker> {
+    // INVARIANT: create_new fails on any existing path, a dangling symlink included.
+    let created = fs_err::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker);
+    match created {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => anyhow::bail!(
+            "an interrupted build, or one whose clean-up failed, left its staging in {staged}. \
+             Once no process from that build is still running \
+             (`pgrep -af 'mkosi|systemd-nspawn|systemd-repart|confos'`), remove it with \
+             `sudo rm -rf {staged} {marker}`, rerun the prep that staged into it \
+             (for example bin/confos-fetch-*), then build again.",
+            staged = staged.display(),
+            marker = marker.display()
+        ),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(StagingMarker {
+        marker: marker.to_path_buf(),
+        staged: staged.to_path_buf(),
+    })
+}
+
+/// Removes `marker` on drop only once `staged` is gone, so a failed clean-up keeps it.
+struct StagingMarker {
+    marker: PathBuf,
+    staged: PathBuf,
+}
+
+impl Drop for StagingMarker {
+    fn drop(&mut self) {
+        if is_gone(&self.staged) {
+            let _ = fs_err::remove_file(&self.marker);
+        }
+    }
+}
+
+/// Nothing, not even a dangling symlink, is at `path`; a failed check counts as present.
+fn is_gone(path: &Path) -> bool {
+    matches!(fs_err::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Recreate `root/name` empty, refusing a symlink.
@@ -628,10 +677,10 @@ fn inject_cloud_init(user_data: &Path, seed_dir: &Path) -> anyhow::Result<()> {
 /// `mkosi.local/` overlay (which holds every per-build injection) and for each
 /// `--profile-dir` copy.
 ///
-/// Cannot run on a hard kill; the next build recovers instead. Exit-time
-/// cleanup wipes `mkosi.local/` wholesale because everything in it is spent by
-/// then; entry-time recovery must stay scoped (the sync-input subdir, the
-/// staged-profile marker), since prep for the build about to run is
+/// Cannot run on a hard kill; the next build then refuses to start (`MKOSI_LOCAL_MARKER`).
+/// Exit-time cleanup wipes `mkosi.local/` wholesale because everything in it is
+/// spent by then; entry-time recovery must stay scoped (the sync-input subdir,
+/// the staged-profile marker), since prep for the build about to run is
 /// indistinguishable from a dead build's residue.
 struct RemoveDirOnDrop {
     dir: PathBuf,
@@ -652,6 +701,12 @@ const STAGED_PROFILE_MARKER: &str = ".confos-staged-profile";
 /// operator prep staged elsewhere in `mkosi.local`.
 const SYNC_INPUT_DIR: &str = ".confos-sync-inputs";
 
+/// The base config's `mkosi.local/`: operator prep plus this build's injections.
+const MKOSI_LOCAL: &str = "mkosi/base/mkosi.local";
+
+/// Present from before a build stages into `MKOSI_LOCAL` until that directory is gone.
+const MKOSI_LOCAL_MARKER: &str = ".confos-build-staged";
+
 /// Whole-checkout build lock: builds share `mkosi.local/`, `mkosi.profiles/`,
 /// `mkosi.output/` and `output/`, so they cannot overlap.
 const BUILD_LOCK: &str = ".confos-build.lock";
@@ -659,8 +714,7 @@ const BUILD_LOCK: &str = ".confos-build.lock";
 /// Take the exclusive build lock, released on drop and on process death (the
 /// kernel drops flock on close, hard kills included).
 ///
-/// Holding it is what makes recovery decidable: no other build can be running,
-/// so anything still staged is abandoned.
+/// Holding it means no other confos build is running; a killed build's mkosi child may still be.
 fn lock_checkout(path: &Path) -> anyhow::Result<fs_err::File> {
     let lock = fs_err::File::create(path)?;
     match lock.file().try_lock() {
@@ -1638,6 +1692,62 @@ mod tests {
         write_sync_inputs(local.path(), &[]).unwrap();
 
         assert!(local.path().join("attest-binary").exists());
+    }
+
+    #[test]
+    fn staging_marker_is_kept_while_its_staging_remains() {
+        let root = TempDir::new().unwrap();
+        let marker = root.path().join(MKOSI_LOCAL_MARKER);
+        let staged = root.path().join("mkosi.local");
+        fs_err::create_dir(&staged).unwrap();
+        drop(mark_staging(&marker, &staged).unwrap());
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn staging_marker_is_removed_once_its_staging_is_gone() {
+        let root = TempDir::new().unwrap();
+        let marker = root.path().join(MKOSI_LOCAL_MARKER);
+        drop(mark_staging(&marker, &root.path().join("mkosi.local")).unwrap());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn staging_marker_is_kept_when_its_staging_cannot_be_checked() {
+        let root = TempDir::new().unwrap();
+        let looped = root.path().join("looped");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        let marker = root.path().join(MKOSI_LOCAL_MARKER);
+        drop(mark_staging(&marker, &looped.join("mkosi.local")).unwrap());
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn mark_staging_refuses_an_existing_marker_and_keeps_the_staging() {
+        let root = TempDir::new().unwrap();
+        let marker = root.path().join(MKOSI_LOCAL_MARKER);
+        let injected = root.path().join("mkosi.local/injected");
+        fs_err::create_dir_all(injected.parent().unwrap()).unwrap();
+        fs_err::write(&injected, "").unwrap();
+        fs_err::write(&marker, "").unwrap();
+        let Err(error) = mark_staging(&marker, injected.parent().unwrap()) else {
+            panic!("staged over an unfinished build");
+        };
+        assert!(error.to_string().contains("sudo rm -rf"), "{error:#}");
+        assert!(injected.exists() && marker.exists());
+    }
+
+    #[test]
+    fn mark_staging_refuses_a_dangling_symlink_marker() {
+        let root = TempDir::new().unwrap();
+        let marker = root.path().join(MKOSI_LOCAL_MARKER);
+        let target = root.path().join("victim");
+        std::os::unix::fs::symlink(&target, &marker).unwrap();
+        let Err(error) = mark_staging(&marker, &root.path().join("mkosi.local")) else {
+            panic!("staged over a dangling marker");
+        };
+        assert!(error.to_string().contains("sudo rm -rf"), "{error:#}");
+        assert!(!target.exists());
     }
 
     #[test]

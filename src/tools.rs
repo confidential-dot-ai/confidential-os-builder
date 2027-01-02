@@ -33,6 +33,11 @@ pub enum ToolError {
          apt sources; see mkosi/base/mkosi.sandbox/etc/apt/sources.list.d/."
     )]
     LiveMirror { tool: String, lines: String },
+
+    #[error(
+        "neither SUDO_USER nor USER is set, so a moved build output has no owner to return to"
+    )]
+    NoInvokingUser,
 }
 
 /// Check that an external tool is available in PATH.
@@ -243,30 +248,28 @@ pub fn run_mkosi(args: &[impl AsRef<OsStr>]) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// Copy a file with sudo and set permissions to 644.
-/// mkosi outputs are root-owned; this copies them to the output directory readably.
+/// Move a root-owned file with sudo and hand it to the invoking user.
 /// Uses OsStr args to avoid lossy UTF-8 conversion corrupting paths.
 pub fn sudo_mv(src: &Path, dst: &Path) -> Result<(), ToolError> {
+    let user = invoking_user(std::env::var("SUDO_USER").ok(), std::env::var("USER").ok())?;
     run_command_streaming(
         "sudo",
         &[OsStr::new("mv"), src.as_os_str(), dst.as_os_str()],
     )?;
-    // RUNTIME lookup — `std::env!("USER")` (the macro) would bake the
-    // build-host's username into the binary, which then fails on any other
-    // machine where that username doesn't exist. Prefer SUDO_USER (when
-    // the caller invoked us through sudo) so we hand ownership back to the
-    // original user rather than root; fall back to USER for the common
-    // case where the user runs confos directly and confos sudo's internally;
-    // and fall back to "root" if neither is set (file stays root-owned —
-    // the operator can chown it after, no failure).
-    let user = std::env::var("SUDO_USER")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "root".to_string());
     run_command_streaming(
         "sudo",
         &[OsStr::new("chown"), OsStr::new(&user), dst.as_os_str()],
     )?;
     Ok(())
+}
+
+/// The user behind this run: `SUDO_USER` when confos itself runs under sudo, else `USER`.
+fn invoking_user(sudo_user: Option<String>, user: Option<String>) -> Result<String, ToolError> {
+    let named = |name: &String| !name.is_empty();
+    sudo_user
+        .filter(named)
+        .or(user.filter(named))
+        .ok_or(ToolError::NoInvokingUser)
 }
 
 /// Make a root-owned file readable (chmod 644 via sudo).
@@ -344,6 +347,23 @@ mod tests {
         fs_err::write(inner.join("f"), b"hi").unwrap();
         force_remove_dir_all(d.path()).unwrap();
         assert!(!d.path().exists());
+    }
+
+    #[test]
+    fn invoking_user_is_a_non_empty_sudo_user_then_user() {
+        let (alice, bob) = (Some("alice".to_string()), Some("bob".to_string()));
+        assert_eq!(invoking_user(alice.clone(), bob.clone()).unwrap(), "alice");
+        assert_eq!(invoking_user(alice, None).unwrap(), "alice");
+        assert_eq!(invoking_user(None, bob.clone()).unwrap(), "bob");
+        assert_eq!(invoking_user(Some(String::new()), bob).unwrap(), "bob");
+        assert!(matches!(
+            invoking_user(None, Some(String::new())),
+            Err(ToolError::NoInvokingUser)
+        ));
+        assert!(matches!(
+            invoking_user(None, None),
+            Err(ToolError::NoInvokingUser)
+        ));
     }
 
     #[test]

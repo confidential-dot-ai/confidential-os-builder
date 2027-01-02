@@ -5,7 +5,7 @@ pub mod manifest;
 pub mod qemu;
 pub mod tools;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Which confidential-VM platform(s) `confos build` should emit
 /// measurements for. The artifact set (disk + UKI + IGVM) is the same
@@ -152,8 +152,9 @@ fn parse_host_data(value: &str) -> Result<[u8; 32], String> {
 
 #[derive(clap::Args)]
 pub struct BuildArgs {
-    /// Output directory for artifacts (IGVM, UKI, manifest, disk image)
-    #[arg(default_value = "base")]
+    /// Output directory for artifacts (IGVM, UKI, manifest, disk image):
+    /// a single directory name under `output/`, not `kernel` (the kernel cache)
+    #[arg(default_value = "base", value_parser = parse_image_name)]
     pub name: PathBuf,
 
     /// Path to cloud-init user-data file to optionally include in the image
@@ -304,6 +305,29 @@ pub(crate) fn is_safe_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// INVARIANT: `output/<name>` is a direct child of `output/` other than the kernel cache.
+fn parse_image_name(name: &str) -> Result<PathBuf, String> {
+    if !is_one_directory_name(name) {
+        return Err(format!("{name:?} is not a single directory name"));
+    }
+    if is_kernel_cache(name) {
+        return Err(format!(
+            "{name:?} is the kernel cache ({})",
+            kernel_cache::KERNEL_OUT_DIR
+        ));
+    }
+    Ok(PathBuf::from(name))
+}
+
+/// A name that `Path::join` appends as exactly one new directory.
+fn is_one_directory_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains('/')
+}
+
+fn is_kernel_cache(name: &str) -> bool {
+    Path::new("output").join(name) == Path::new(kernel_cache::KERNEL_OUT_DIR)
 }
 
 /// NAME becomes a file under mkosi.local, so it gets the same charset
