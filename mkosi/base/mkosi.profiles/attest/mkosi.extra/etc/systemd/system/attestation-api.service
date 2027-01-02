@@ -15,6 +15,14 @@ RestartSec=3
 # attestation-api binary probes for whichever is available at runtime.
 DeviceAllow=/dev/sev-guest rwm
 DeviceAllow=/dev/tdx_guest rwm
+# AF_VSOCK: the host QGS (TDX quotes) and the host collateral cache.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_VSOCK
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+LockPersonality=yes
+RestrictRealtime=yes
+CapabilityBoundingSet=CAP_CHOWN
 
 [Install]
 WantedBy=multi-user.target

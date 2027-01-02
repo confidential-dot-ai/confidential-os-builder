@@ -23,6 +23,14 @@ a warning.
 - `confos build` fails when neither `SUDO_USER` nor `USER` is set, instead of
   leaving its output owned by root.
 
+### Security
+- The `attest` profile's `attestation-api.service` gets the sandbox the
+  `attest-gpu` unit already has: `RestrictAddressFamilies=` (UNIX, INET,
+  INET6, NETLINK, VSOCK), `NoNewPrivileges=`, `ProtectHome=`, `PrivateTmp=`,
+  `LockPersonality=` and `RestrictRealtime=`. It still runs as root, now with
+  only `CAP_CHOWN`.
+  **Alters measurements** of every image built with `--profile attest`.
+
 ## [0.10.0] — 2026-12-27
 
 Driver 595.112.13 for GPU images (fixes GSP-RM heap exhaustion that left B200/B300 GPUs unusable after days of NVML polling), with the NVIDIA attestation SDK 2026.11.23 runtime (attestation-api-gpu 2.0.1, NRAS v4), and kernels that support up to 512 vCPUs (was 64). Also the general-purpose user-data disk encryption, key release and plaintext-disk support since v0.9.0. Alters measurements of every image; see the entries below.
