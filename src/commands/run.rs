@@ -6,7 +6,7 @@ use crate::RunArgs;
 
 const ALLOWED_DISK_FORMATS: &[&str] = &["raw", "qcow2"];
 // `build.platform` values that `confos run` knows how to launch. Keep in
-// sync with commands::build::run() — adding a new BuildPlatform variant
+// sync with commands::build::disk::build_disk() — adding a new BuildPlatform variant
 // there without teaching the runner about its hardware tier produces a
 // misleading "unsupported" error.
 const ALLOWED_PLATFORMS: &[&str] = &["snp", "tdx", "multi", "generic"];

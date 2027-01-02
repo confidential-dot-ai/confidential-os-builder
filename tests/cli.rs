@@ -257,7 +257,7 @@ fn test_build_rejects_skip_igvm_with_explicit_platform() {
     // The deprecated alias is rejected when combined with an explicit
     // --platform (other than the default) so silent ambiguity is
     // impossible. We exercise the --help path indirectly here — the
-    // actual rejection happens at run-time in commands::build::run, so
+    // actual rejection happens at run-time in commands::build::disk, so
     // assert it via a build invocation that fails fast on mkosi.
     let mut cmd = Command::cargo_bin("confos").unwrap();
     cmd.args(["build", "--platform", "snp", "--skip-igvm"])
