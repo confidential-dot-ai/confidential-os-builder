@@ -11,6 +11,18 @@ a warning.
 
 ## [Unreleased]
 
+### Changed
+- `confos build` accepts only a single directory name other than `kernel` as
+  `NAME`, so a build cannot clear a directory outside `output/` or the kernel
+  cache.
+- After a build is killed, interrupted or fails to clean up, the next
+  `confos build` refuses to start until `mkosi/base/mkosi.local` and
+  `.confos-build-staged` are removed. The error prints the clean-up command.
+
+### Fixed
+- `confos build` fails when neither `SUDO_USER` nor `USER` is set, instead of
+  leaving its output owned by root.
+
 ## [0.10.0] — 2026-12-27
 
 Driver 595.112.13 for GPU images (fixes GSP-RM heap exhaustion that left B200/B300 GPUs unusable after days of NVML polling), with the NVIDIA attestation SDK 2026.11.23 runtime (attestation-api-gpu 2.0.1, NRAS v4), and kernels that support up to 512 vCPUs (was 64). Also the general-purpose user-data disk encryption, key release and plaintext-disk support since v0.9.0. Alters measurements of every image; see the entries below.

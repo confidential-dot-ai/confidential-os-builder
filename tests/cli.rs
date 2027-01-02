@@ -333,6 +333,87 @@ fn parse_build_args(args: &[&str]) -> Result<BuildArgs, clap::Error> {
 }
 
 #[test]
+fn test_build_name_is_one_directory_name_other_than_the_kernel_cache() {
+    for name in ["ta", "ta.v2", "kernels", "kernel.v2"] {
+        let args = parse_build_args(&["build", name]).unwrap();
+        assert_eq!(args.name, std::path::Path::new(name));
+    }
+    assert_eq!(
+        parse_build_args(&["build"]).unwrap().name,
+        std::path::Path::new("base")
+    );
+    for name in [
+        "/tmp/x", "../x", "a/b", ".", "..", "./ta", "ta/", "ta/.", "",
+    ] {
+        let error = parse_build_args(&["build", name]).err();
+        assert!(error.is_some(), "{name:?} accepted");
+    }
+    let Err(error) = parse_build_args(&["build", "kernel"]) else {
+        panic!("kernel accepted");
+    };
+    assert!(error.to_string().contains("kernel cache"), "{error}");
+}
+
+/// `confos build --root-disk` in `checkout` with no tools on PATH, so it fails before mkosi runs.
+fn failed_root_disk_build(
+    checkout: &std::path::Path,
+    args: &[&std::ffi::OsStr],
+) -> assert_cmd::assert::Assert {
+    let no_tools = tempfile::tempdir().unwrap();
+    Command::cargo_bin("confos")
+        .unwrap()
+        .current_dir(checkout)
+        .env("PATH", no_tools.path())
+        .args(["build", "--root-disk"])
+        .args(args)
+        .assert()
+        .failure()
+}
+
+#[test]
+fn test_build_refuses_while_an_unfinished_build_staging_remains() {
+    let checkout = tempfile::tempdir().unwrap();
+    let leftover = checkout.path().join("mkosi/base/mkosi.local/leftover");
+    std::fs::create_dir_all(leftover.parent().unwrap()).unwrap();
+    std::fs::write(&leftover, "").unwrap();
+    let marker = checkout.path().join(".confos-build-staged");
+    std::fs::write(&marker, "").unwrap();
+    failed_root_disk_build(checkout.path(), &[])
+        .stderr(predicates::str::contains(
+            "pgrep -af 'mkosi|systemd-nspawn|systemd-repart|confos'",
+        ))
+        .stderr(predicates::str::contains(
+            "sudo rm -rf mkosi/base/mkosi.local .confos-build-staged",
+        ));
+    assert!(leftover.exists() && marker.exists());
+}
+
+#[test]
+fn test_failed_build_removes_its_staging_and_marker() {
+    let checkout = tempfile::tempdir().unwrap();
+    let extra = tempfile::tempdir().unwrap();
+    std::fs::write(extra.path().join("f"), "").unwrap();
+    failed_root_disk_build(
+        checkout.path(),
+        &["--extra".as_ref(), extra.path().as_os_str()],
+    )
+    .stderr(predicates::str::contains("mkosi"));
+    assert!(!checkout.path().join("mkosi/base/mkosi.local").exists());
+    assert!(!checkout.path().join(".confos-build-staged").exists());
+}
+
+#[test]
+fn test_build_whose_clean_up_fails_keeps_its_marker() {
+    let checkout = tempfile::tempdir().unwrap();
+    let not_a_dir = checkout.path().join("mkosi/base/mkosi.local");
+    std::fs::create_dir_all(not_a_dir.parent().unwrap()).unwrap();
+    std::fs::write(&not_a_dir, "").unwrap();
+    failed_root_disk_build(checkout.path(), &[]);
+    assert!(checkout.path().join(".confos-build-staged").exists());
+    failed_root_disk_build(checkout.path(), &[]).stderr(predicates::str::contains("sudo rm -rf"));
+}
+
+#[test]
 fn test_run_port_forward_flag() {
     let mut cmd = Command::cargo_bin("confos").unwrap();
     cmd.args(["run", "--help"])

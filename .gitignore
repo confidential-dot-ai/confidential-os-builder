@@ -31,6 +31,7 @@ PROGRESS*.md
 /mkosi/base/mkosi.extra/usr/lib/modules/
 .claude/
 
-# Whole-checkout build lock (confos build holds it for the run)
+# confos build's whole-checkout lock and staging marker
 /.confos-build.lock
+/.confos-build-staged
 __pycache__/

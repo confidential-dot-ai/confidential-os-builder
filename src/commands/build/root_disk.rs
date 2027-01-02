@@ -95,14 +95,26 @@ const ROOT_DISK_STAGING: &str = "mkosi.output/rootfs-staging";
 /// The base profile's state.d file; the boot initrd powers off on a root without one.
 const BASE_STATE: &str = "usr/lib/confai/state.d/00-base.conf";
 
+/// INVARIANT: each path from `tree` down to the state file is checked with lstat top down,
+/// so no symlink on the way is followed.
 fn require_base_state(tree: &Path) -> anyhow::Result<()> {
     let state = tree.join(BASE_STATE);
-    let metadata = fs_err::symlink_metadata(&state)?;
-    anyhow::ensure!(
-        metadata.is_file(),
-        "{} is not a regular file",
-        state.display()
-    );
+    let lstat = |path: &Path| {
+        fs_err::symlink_metadata(path)
+            .map_err(|error| anyhow::anyhow!("checking {}: {error}", state.display()))
+    };
+    let mut dirs: Vec<&Path> = state
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(tree))
+        .collect();
+    dirs.reverse();
+    for dir in dirs {
+        let is_dir = lstat(dir)?.is_dir();
+        anyhow::ensure!(is_dir, "{} is not a directory", dir.display());
+    }
+    let is_file = lstat(&state)?.is_file();
+    anyhow::ensure!(is_file, "{} is not a regular file", state.display());
     Ok(())
 }
 
@@ -180,6 +192,63 @@ mod tests {
 
         fs_err::write(&state, "").unwrap();
         require_base_state(tree.path()).unwrap();
+    }
+
+    /// A directory outside any tree that holds a valid base state file.
+    fn host_with_base_state() -> TempDir {
+        let host = TempDir::new().unwrap();
+        let state = host.path().join(BASE_STATE);
+        fs_err::create_dir_all(state.parent().unwrap()).unwrap();
+        fs_err::write(&state, "").unwrap();
+        host
+    }
+
+    #[test]
+    fn require_base_state_refuses_a_symlinked_state_dir() {
+        let (tree, host) = (TempDir::new().unwrap(), host_with_base_state());
+        let state_dir = Path::new(BASE_STATE).parent().unwrap();
+        fs_err::create_dir_all(tree.path().join(state_dir.parent().unwrap())).unwrap();
+        std::os::unix::fs::symlink(host.path().join(state_dir), tree.path().join(state_dir))
+            .unwrap();
+        let error = require_base_state(tree.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("state.d is not a directory"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn require_base_state_refuses_a_symlinked_usr() {
+        let (tree, host) = (TempDir::new().unwrap(), host_with_base_state());
+        std::os::unix::fs::symlink(host.path().join("usr"), tree.path().join("usr")).unwrap();
+        let error = require_base_state(tree.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("usr is not a directory"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn require_base_state_refuses_a_symlinked_usr_before_looking_through_it() {
+        let (tree, host) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        std::os::unix::fs::symlink(host.path(), tree.path().join("usr")).unwrap();
+        let error = require_base_state(tree.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("usr is not a directory"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn require_base_state_refuses_a_symlinked_tree_root() {
+        let (root, host) = (TempDir::new().unwrap(), host_with_base_state());
+        let tree = root.path().join("image");
+        std::os::unix::fs::symlink(host.path(), &tree).unwrap();
+        let error = require_base_state(&tree).unwrap_err();
+        assert!(
+            error.to_string().contains("image is not a directory"),
+            "{error:#}"
+        );
     }
 
     #[test]
